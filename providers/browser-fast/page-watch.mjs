@@ -49,7 +49,7 @@ export function watchOptions(args) {
 
 // Both probes run in a CDP isolated world. Caller strings are JSON data only.
 function health() {
-  const human = document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-running, #challenge-form')
+  const human = document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], input[name="cf-turnstile-response"], #challenge-running, #challenge-form')
     || /^(just a moment|verify you are human|attention required)/i.test(document.title);
   const login = /^\/(?:auth\/)?(?:login|sign-in|signin)(?:\/|$)/i.test(location.pathname)
     || [...document.querySelectorAll('input[type="password"]')].some(el => el.getClientRects().length);
@@ -60,12 +60,20 @@ function health() {
 
 function observeDocument({ selector, state, text, extract_attr, extract_text, max_bytes, timeout_ms }, key) {
   return new Promise(resolve => {
-    let frame, timer;
-    const observer = new MutationObserver(check);
+    let frame, timer, textTimer;
+    // Reading rendered text can force layout. Sample a continuous stream
+    // without postponing the check indefinitely while tokens keep arriving.
+    const observer = new MutationObserver(text ? () => {
+      textTimer ??= setTimeout(() => {
+        textTimer = undefined;
+        check();
+      }, 50);
+    } : check);
     function finish(value) {
       observer.disconnect();
       cancelAnimationFrame(frame);
       clearTimeout(timer);
+      clearTimeout(textTimer);
       delete globalThis[key];
       resolve(value);
     }
@@ -93,7 +101,7 @@ function observeDocument({ selector, state, text, extract_attr, extract_text, ma
     }
     globalThis[key] = () => finish({ matched: false, timed_out: true });
     timer = setTimeout(globalThis[key], timeout_ms);
-    observer.observe(document, { childList: true, attributes: true, characterData: true, subtree: true });
+    observer.observe(document, { childList: true, attributes: !text, characterData: true, subtree: true });
     // A CSS animation can change visibility without any DOM mutation.
     if (state === 'visible' || state === 'hidden') {
       const tick = () => { frame = requestAnimationFrame(tick); check(); };

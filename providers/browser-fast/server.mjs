@@ -1113,6 +1113,24 @@ function formatBinding(binding) {
   return `browser_target="${binding.target}", browser_backend=${binding.browserBackend ? `"${binding.browserBackend}"` : 'default'}, browser_profile=${binding.browserProfile ? `"${binding.browserProfile}"` : 'none'}`;
 }
 
+// A dialog or a navigating frame can stall renderer calls. Preserve the
+// target ID and cached URL even when that page cannot report focus or title.
+async function inventoryItem({ targetId, page }) {
+  const fallback = { targetId, url: page.url(), title: '', active: false };
+  let timer;
+  try {
+    const [title, active] = await Promise.race([
+      Promise.all([page.title(), page.evaluate(() => document.hasFocus())]),
+      new Promise(resolve => { timer = setTimeout(() => resolve(['', false]), 300); })
+    ]);
+    return { ...fallback, title, active };
+  } catch {
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export class FastBrowser {
   // defaultTarget is resolved once so an invalid MCP_BROWSER_DEFAULT_TARGET fails at startup.
   constructor({
@@ -1210,12 +1228,8 @@ export class FastBrowser {
     const supported = typeof this.runner.withPages === 'function';
     let items;
     if (supported) {
-      items = await this.runner.withPages(target, selection, undefined, pages => Promise.all(
-        pages.map(async ({ targetId, page }) => ({
-          targetId, url: page.url(), title: await page.title(),
-          active: await page.evaluate(() => document.hasFocus())
-        }))
-      ));
+      items = await this.runner.withPages(target, selection, undefined,
+        pages => Promise.all(pages.map(inventoryItem)));
     } else {
       const listed = await this.listTabsUnlocked(target, selection);
       if (listed.error) throw fastError('BROWSER_FAST_OBSERVE_FAILED', listed.error);
@@ -1237,11 +1251,20 @@ export class FastBrowser {
   async readOnlyTab(target, selection, tab, options, signal) {
     if (!this.runner.withPages) throw fastError('BROWSER_FAST_UNSUPPORTED', 'this runner does not support page probes');
     signal?.throwIfAborted();
-    return this.runner.withPages(target, selection, tab, async pages => {
-      const page = pages.find(item => item.targetId === tab)?.page;
-      if (!page) throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'no matching live page in the selected browser');
-      return readPage(page, options, signal);
-    });
+    let page;
+    try {
+      return await this.runner.withPages(target, selection, tab, async pages => {
+        page = pages.find(item => item.targetId === tab)?.page;
+        if (!page) throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'no matching live page in the selected browser');
+        return readPage(page, options, signal);
+      });
+    } catch (error) {
+      if (page?.isClosed() || error.code === 'CLOAKBROWSER_TARGET_NOT_FOUND' || error.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
+        this.tabBindings.evict(tab);
+        throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser', error);
+      }
+      throw error;
+    }
   }
 
   async watch(args = {}, signal) {
@@ -1555,7 +1578,7 @@ export class FastBrowser {
     full_page = false,
     annotate = false,
     path: outputPath
-  } = {}) {
+  } = {}, signal) {
     const requestedTab = requiredString(tab, 'tab');
     const { target, requested } = this.resolveBoundCallSelectors({
       browser_target,
@@ -1574,7 +1597,7 @@ export class FastBrowser {
         return {
           browser_target: target, browser_backend: selection.browserBackend ?? null,
           browser_profile: selection.browserProfile ?? null, tab: requestedTab, kind,
-          result: await this.readOnlyTab(target, selection, requestedTab)
+          result: await this.readOnlyTab(target, selection, requestedTab, undefined, signal)
         };
       case 'console':
         command = clear ? ['console', '--clear'] : ['console'];
@@ -1751,7 +1774,7 @@ export function createBrowserFastServer({ browser } = {}) {
       if (request.params.name === 'observe') return jsonResult(await browser.observe(request.params.arguments ?? {}));
       if (request.params.name === 'execute') return jsonResult(await browser.execute(request.params.arguments ?? {}));
       if (request.params.name === 'watch') return jsonResult(await browser.watch(request.params.arguments ?? {}, signal));
-      if (request.params.name === 'inspect') return jsonResult(await browser.inspect(request.params.arguments ?? {}));
+      if (request.params.name === 'inspect') return jsonResult(await browser.inspect(request.params.arguments ?? {}, signal));
       return errorResult(fastError('UNKNOWN_BROWSER_FAST_TOOL', `unknown tool: ${request.params.name}`));
     } catch (error) {
       return errorResult(error);

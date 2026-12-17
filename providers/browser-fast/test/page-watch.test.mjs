@@ -30,6 +30,39 @@ test('inventory bypasses preparation, activation and snapshots, honors URL opt-o
   await assert.rejects(browser.watch({tab:'tab1', text:'ready', browser_target:'linux'}), /conflict|mismatch/i);
 });
 
+test('a hanging or navigating tab cannot suppress its peers', { timeout: 2000 }, async () => {
+  const pending = () => new Promise(() => {});
+  const page = { url: () => 'about:blank', title: async () => 'ok', evaluate: async () => true };
+  const runner = { batch: assert.fail, withPages: (_, _sel, _tab, read) => read([
+    { targetId: 'blocked', page: { ...page, title: pending } },
+    { targetId: 'dialog', page: { ...page, evaluate: pending } },
+    { targetId: 'moving', page: { ...page, evaluate() { throw Error('context destroyed'); } } },
+    { targetId: 'ready', page }
+  ]) };
+  const result = await new FastBrowser({runner}).observe({scope:'tabs'});
+  assert.equal(result.active_tab, 'ready');
+  assert.equal(result.tabs.length, 4);
+  assert.equal(result.tabs[3].title, 'ok');
+});
+
+test('missing pages evict bindings, cancelled health preserves them', async () => {
+  const runner = { batch: assert.fail, withPages: (_, _sel, tab, read) => {
+    if (tab === 'managed') throw Object.assign(Error('gone'), {code:'CLOAKBROWSER_TARGET_NOT_FOUND'});
+    return read([]);
+  }};
+  const browser = new FastBrowser({runner});
+  for (const tab of ['managed','external','aborted']) {
+    browser.tabBindings.bind(tab, { target:'windows', browserBackend:'chrome' });
+    if (tab === 'aborted') {
+      await assert.rejects(browser.inspect({tab,kind:'health'}, AbortSignal.abort()), {name:'AbortError'});
+      assert.ok(browser.tabBindings.get(tab));
+    } else {
+      await assert.rejects(browser.inspect({tab,kind:'health'}), {code:'BROWSER_FAST_TAB_NOT_FOUND'});
+      assert.equal(browser.tabBindings.get(tab), undefined);
+    }
+  }
+});
+
 test('watch rejects scripts, ambiguous conditions and out-of-range limits before accessing the browser', async () => {
   const browser = new FastBrowser({runner:{batch:assert.fail},defaultTarget:'linux'});
   for (const input of [{}, {url:'x',selector:'x'}, {text:'t',extract_text:true}, {selector:'x',state:'hidden',extract_attr:'id'},
@@ -110,6 +143,10 @@ test('isolated Chromium page probes and concurrent waits', { skip: !executablePa
     assert.deepEqual(counts(),baseline);
     await page.setContent('<input type="password">');
     assert.equal((await health()).authGate,'LOGIN_REQUIRED');
+    for (const markup of ['<iframe src="about:blank#turnstile"></iframe>', '<input type="hidden" name="cf-turnstile-response">']) {
+      await page.setContent(markup);
+      assert.equal((await health()).authGate,'HUMAN_CHECK_REQUIRED');
+    }
     await page.setContent('<title>Verify you are human</title>');
     const gate=await health();
     assert.equal(gate.authGate,'HUMAN_CHECK_REQUIRED');
@@ -164,6 +201,7 @@ test('isolated Chromium page probes and concurrent waits', { skip: !executablePa
     await waitForWatches(1);
     await page.close();
     await closing;
+    assert.equal(browser.tabBindings.get(tab), undefined);
     // Playwright consumes its own once('close') listener when the page closes.
     assert.equal(page.listenerCount('close'), 0);
     assert.deepEqual(counts().slice(1), baseline.slice(1));
