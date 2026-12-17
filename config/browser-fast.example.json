@@ -1,0 +1,16 @@
+{
+  "_comment": "Keep managed CloakBrowser x-main as the shared Linux default. Select Chrome per call without rewriting this file. For explicit isolation, send browser_profile with browser_backend; Chrome creates persistent named profiles, while CloakBrowser names must be defined below.",
+  "version": 2,
+  "linux": {
+    "browser": "cloakbrowser",
+    "profile": "x-main"
+  },
+  "cloakbrowser": {
+    "profiles": {
+      "x-main": {
+        "headless": false,
+        "humanize": true
+      }
+    }
+  }
+}

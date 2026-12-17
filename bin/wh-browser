@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script=$(readlink -f -- "${BASH_SOURCE[0]}")
+root=$(dirname "$(dirname "$script")")
+
+if [[ ${1:-} != mcp ]]; then
+  exec "${WH_BROWSER_NODE:-node}" "$root/scripts/wh-browser.cjs" "$@"
+fi
+
+case "$#:${2:-}" in
+  2:fast)     provider=browser-fast ;;
+  2:devtools) provider=browser ;;
+  2:daily)    provider=browser-daily ;;
+  *)
+    echo 'usage: wh-browser mcp <fast|devtools|daily>' >&2
+    exit 2
+    ;;
+esac
+exec "${WH_BROWSER_NODE:-node}" "$root/providers/$provider/server.mjs"
