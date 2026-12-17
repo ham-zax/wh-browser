@@ -14,6 +14,7 @@
     "@modelcontextprotocol/server": "2.4.0",
     "agent-browser": "0.45.0",
     "cloakbrowser": "0.7.3",
+    "patchright": "1.66.0",
     "playwright-core": "1.64.0",
     "zod": "4.4.3"
   }

@@ -18,6 +18,7 @@ import {
   resolveLinuxBrowserBackend
 } from './browser-backend-config.mjs';
 import { ManagedCloakBrowserRuntime } from './cloakbrowser-runtime.mjs';
+import { ManagedPatchrightRuntime } from './patchright-runtime.mjs';
 import { resolveBrowserMemory } from './browser-memory.mjs';
 import { readPage, watchOptions, watchSchema } from './page-watch.mjs';
 import { loopbackUrl, readTargetInfo } from './target-info.mjs';
@@ -98,16 +99,19 @@ function browserProfileName(value) {
 
 function browserSelection(target, backend, profile) {
   const browserProfile = browserProfileName(profile);
-  if (backend !== undefined && !['chrome', 'cloakbrowser'].includes(backend)) {
-    throw fastError('INVALID_ARGUMENT', 'browser_backend must be chrome or cloakbrowser');
+  if (backend !== undefined && !['chrome', 'patchright', 'cloakbrowser'].includes(backend)) {
+    throw fastError('INVALID_ARGUMENT', 'browser_backend must be chrome, patchright, or cloakbrowser');
   }
   if (target === 'windows') {
+    if (backend === 'patchright') {
+      throw fastError('UNSUPPORTED_BROWSER_BACKEND', 'patchright backend is supported on linux target only; use chrome or cloakbrowser on windows');
+    }
     return { browserBackend: backend ?? 'chrome', browserProfile };
   }
   if (browserProfile !== undefined && backend === undefined) {
     throw fastError(
       'INVALID_ARGUMENT',
-      'browser_profile requires an explicit browser_backend for Linux: pass browser_backend: "chrome" (auto-creates named profiles) or browser_backend: "cloakbrowser" (uses profiles defined in ~/.config/mcp-dev-bridge/browser-fast.json)'
+      'browser_profile requires an explicit browser_backend for Linux: pass browser_backend: "chrome", browser_backend: "patchright" (auto-create named profiles), or browser_backend: "cloakbrowser" (uses profiles defined in ~/.config/mcp-dev-bridge/browser-fast.json)'
     );
   }
   return { browserBackend: backend, browserProfile };
@@ -314,6 +318,7 @@ export class AgentBrowserRunner {
     linuxBackendResolve = resolveLinuxBrowserBackend,
     linuxChromeProfilesRoot = DEFAULT_LINUX_CHROME_PROFILES_ROOT,
     cloakbrowserRuntime = new ManagedCloakBrowserRuntime(),
+    patchrightRuntime = new ManagedPatchrightRuntime(),
     now = () => Date.now()
   } = {}) {
     this.env = env;
@@ -324,6 +329,7 @@ export class AgentBrowserRunner {
     this.linuxBackendResolve = linuxBackendResolve;
     this.linuxChromeProfilesRoot = linuxChromeProfilesRoot;
     this.cloakbrowserRuntime = cloakbrowserRuntime;
+    this.patchrightRuntime = patchrightRuntime;
     this.now = now;
     this.windowsAgentRuntimePromise = null;
     this.windowsEndpoints = new Map();
@@ -332,6 +338,7 @@ export class AgentBrowserRunner {
     this.externalDefaultOwned = new Map();
     this.externalDefaultInspected = new Set();
     this.cloakbrowserClaims = new Map();
+    this.patchrightClaims = new Map();
     this.cloakbrowserAllocationTails = new Map();
     this.tabSessions = new Map();
     this.closed = false;
@@ -521,7 +528,7 @@ export class AgentBrowserRunner {
       env.AGENT_BROWSER_PROFILE = profileDir;
     }
     this.linuxSessions.set(session, env);
-    const idleTimeout = backend.browser === 'cloakbrowser' && backend.managed === true ? '0' : '1h';
+    const idleTimeout = backend.managed === true ? '0' : '1h';
     const args = [
       AGENT_BROWSER_JS,
       '--session', session,
@@ -542,6 +549,18 @@ export class AgentBrowserRunner {
     return parseAgentBrowserBatch(result);
   }
 
+  managedRuntimeFor(browser) {
+    return browser === 'patchright' ? this.patchrightRuntime : this.cloakbrowserRuntime;
+  }
+
+  managedClaimsFor(browser) {
+    return browser === 'patchright' ? this.patchrightClaims : this.cloakbrowserClaims;
+  }
+
+  managedKey(browser, profileName) {
+    return `${browser}:${profileName}`;
+  }
+
   isManagedCloakBrowserCommand(command) {
     const op = command?.[0];
     return ['click', 'fill', 'type', 'check', 'uncheck', 'select', 'press', 'hover', 'drag'].includes(op)
@@ -556,7 +575,7 @@ export class AgentBrowserRunner {
     const active = tabs.find(tab => tab.active === true) ?? tabs[0];
     const targetId = active?.targetId ?? active?.tabId;
     if (!targetId) throw fastError('BROWSER_FAST_COMMAND_FAILED', 'browser has no active tab');
-    return this.cloakbrowserRuntime.pageForTarget(backend.profileName, targetId);
+    return this.managedRuntimeFor(backend.browser).pageForTarget(backend.profileName, targetId);
   }
 
   async managedRefBox(backend, ref) {
@@ -740,10 +759,10 @@ export class AgentBrowserRunner {
     const selected = await this.linuxBackendResolve({ browser: browserBackend, profile: browserProfile });
     const session = this.linuxSession(selected, sessionTab);
     if (selected.managed === true) {
-      const runtime = await this.cloakbrowserRuntime.ensure(selected);
+      const runtime = await this.managedRuntimeFor(selected.browser).ensure(selected);
       const backend = { ...selected, session, cdp: runtime.cdp };
       // Serialized with tab allocation so the before/after inventory sees one new page.
-      await this.withCloakBrowserAllocation(selected.profileName,
+      await this.withCloakBrowserAllocation(this.managedKey(selected.browser, selected.profileName),
         () => this.ensureExternalPinnedSession(backend, session, sessionTab));
       const result = await this.managedLinuxBatch(backend, commands, { bail });
       return { ...result, browserBackend: selected.browser, browserProfile: selected.profileName };
@@ -798,16 +817,17 @@ export class AgentBrowserRunner {
   }
 
   claimTab(target, { browserBackend, browserProfile, tab } = {}) {
-    if (target !== 'linux' || browserBackend !== 'cloakbrowser' || !browserProfile || !tab) return;
-    const claims = this.cloakbrowserClaims.get(browserProfile) ?? new Map();
+    if (target !== 'linux' || !['cloakbrowser', 'patchright'].includes(browserBackend) || !browserProfile || !tab) return;
+    const map = this.managedClaimsFor(browserBackend);
+    const claims = map.get(browserProfile) ?? new Map();
     claims.set(tab, this.now());
-    this.cloakbrowserClaims.set(browserProfile, claims);
+    map.set(browserProfile, claims);
   }
 
   releaseTab(target, { browserBackend, browserProfile, tab } = {}) {
     if (target !== 'linux' || !tab) return;
-    if (browserBackend === 'cloakbrowser' && browserProfile) {
-      this.cloakbrowserClaims.get(browserProfile)?.delete(tab);
+    if (['cloakbrowser', 'patchright'].includes(browserBackend) && browserProfile) {
+      this.managedClaimsFor(browserBackend).get(browserProfile)?.delete(tab);
     }
     const session = this.tabSessions.get(String(tab));
     if (session) {
@@ -823,13 +843,16 @@ export class AgentBrowserRunner {
       return { tab, browserBackend: selected.browser, browserProfile: selected.profileName };
     }
 
-    await this.cloakbrowserRuntime.ensure(selected);
-    return await this.withCloakBrowserAllocation(selected.profileName, async () => {
-      const liveTargets = await this.cloakbrowserRuntime.listTargets(selected.profileName);
+    const runtime = this.managedRuntimeFor(selected.browser);
+    const claimsMap = this.managedClaimsFor(selected.browser);
+    const allocKey = this.managedKey(selected.browser, selected.profileName);
+    await runtime.ensure(selected);
+    return await this.withCloakBrowserAllocation(allocKey, async () => {
+      const liveTargets = await runtime.listTargets(selected.profileName);
       const liveIds = new Set(liveTargets.map(item => item.targetId));
       const isBlankUrl = url => url === 'about:blank' || url === 'chrome://newtab/' || url === '';
       const blankIds = new Set(liveTargets.filter(item => isBlankUrl(item.url)).map(item => item.targetId));
-      const claims = this.cloakbrowserClaims.get(selected.profileName) ?? new Map();
+      const claims = claimsMap.get(selected.profileName) ?? new Map();
       const now = this.now();
       for (const [claimed, claimedAt] of claims) {
         // Drop a claim on a tab that died, and release a claim on a blank tab after a long
@@ -844,16 +867,16 @@ export class AgentBrowserRunner {
         this.releaseTab(target, { browserBackend: selected.browser, browserProfile: selected.profileName, tab: targetId });
         throw fastError(
           'BROWSER_FAST_TAB_NOT_FOUND',
-          `tab ${targetId} is no longer open in managed CloakBrowser profile ${selected.profileName}; call observe() without tab to attach to an active tab`
+          `tab ${targetId} is no longer open in managed ${selected.browser} profile ${selected.profileName}; call observe() without tab to attach to an active tab`
         );
       }
       if (targetId === undefined) {
         const reusableBlank = liveTargets.find(item => blankIds.has(item.targetId) && !claims.has(item.targetId));
         targetId = reusableBlank?.targetId ?? (claims.size === 0 ? liveTargets[0]?.targetId : undefined);
-        if (targetId === undefined) targetId = (await this.cloakbrowserRuntime.newTarget(selected.profileName)).targetId;
+        if (targetId === undefined) targetId = (await runtime.newTarget(selected.profileName)).targetId;
       }
       claims.set(targetId, now);
-      this.cloakbrowserClaims.set(selected.profileName, claims);
+      claimsMap.set(selected.profileName, claims);
       return {
         tab: targetId,
         browserBackend: selected.browser,
@@ -877,14 +900,16 @@ export class AgentBrowserRunner {
     } else {
       const selected = await this.linuxBackendResolve({ browser: browserBackend, profile: browserProfile });
       if (selected.managed) {
+        const runtime = this.managedRuntimeFor(selected.browser);
+        const profileName = selected.profileName ?? browserProfile;
         if (tab) {
-          const page = await this.cloakbrowserRuntime.pageForTarget(browserProfile, tab);
+          const page = await runtime.pageForTarget(profileName, tab);
           return read([{ targetId: tab, page }]);
         }
         try {
-          return read(await this.cloakbrowserRuntime.listTargets(browserProfile));
+          return read(await runtime.listTargets(profileName));
         } catch (error) {
-          if (error.code === 'CLOAKBROWSER_RUNTIME_UNAVAILABLE') return read([]);
+          if (error.code === 'CLOAKBROWSER_RUNTIME_UNAVAILABLE' || error.code === 'PATCHRIGHT_RUNTIME_UNAVAILABLE') return read([]);
           throw error;
         }
       }
@@ -996,7 +1021,7 @@ export class AgentBrowserRunner {
         await closeExternalOwnedPage(owned.websocket, owned.targetId);
       } catch {} // Never close other clients' tabs on ambiguous state.
     }
-    await this.cloakbrowserRuntime.close();
+    await Promise.all([this.cloakbrowserRuntime.close(), this.patchrightRuntime.close()]);
   }
 }
 
@@ -1183,8 +1208,8 @@ export class FastBrowser {
       if (explicitTarget !== bound.target) conflicts.push(`browser_target="${explicitTarget}"`);
     }
     if (browser_backend !== undefined) {
-      if (!['chrome', 'cloakbrowser'].includes(browser_backend)) {
-        throw fastError('INVALID_ARGUMENT', 'browser_backend must be chrome or cloakbrowser');
+      if (!['chrome', 'patchright', 'cloakbrowser'].includes(browser_backend)) {
+        throw fastError('INVALID_ARGUMENT', 'browser_backend must be chrome, patchright, or cloakbrowser');
       }
       if (bound.browserBackend !== undefined && browser_backend !== bound.browserBackend) {
         conflicts.push(`browser_backend="${browser_backend}"`);
@@ -1259,7 +1284,7 @@ export class FastBrowser {
         return readPage(page, options, signal);
       });
     } catch (error) {
-      if (page?.isClosed() || error.code === 'CLOAKBROWSER_TARGET_NOT_FOUND' || error.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
+      if (page?.isClosed() || error.code === 'CLOAKBROWSER_TARGET_NOT_FOUND' || error.code === 'PATCHRIGHT_TARGET_NOT_FOUND' || error.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
         this.tabBindings.evict(tab);
         throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser', error);
       }
@@ -1706,9 +1731,9 @@ export function createBrowserFastServer({ browser } = {}) {
       inputSchema: {
         type: 'object',
         properties: {
-          browser_target: { type: 'string', enum: ['windows', 'linux'], description: `Omit for this host's default (currently "${resolvedDefaultTarget}"). Use "linux" for a Linux Chrome or CloakBrowser backend, or "windows" for Windows Chrome/CloakBrowser.` },
-          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Select Chrome or CloakBrowser. Omit for the host default; on Linux, set explicitly whenever browser_profile is set (chrome auto-creates named profiles; cloakbrowser uses pre-defined profiles).' },
-          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows and Linux Chrome create or reuse an isolated profile by this name; CloakBrowser uses the named profile defined in browser-fast.json.' },
+          browser_target: { type: 'string', enum: ['windows', 'linux'], description: `Omit for this host's default (currently "${resolvedDefaultTarget}"). Use "linux" for Linux Chrome, Patchright, or CloakBrowser, or "windows" for Windows Chrome/CloakBrowser.` },
+          browser_backend: { type: 'string', enum: ['chrome', 'patchright', 'cloakbrowser'], description: 'Select Chrome, Patchright (stealth Chrome without session limits), or CloakBrowser. Omit for the host default; on Linux, set explicitly whenever browser_profile is set (chrome and patchright auto-create named profiles; cloakbrowser uses pre-defined profiles).' },
+          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows Chrome, Linux Chrome, and Linux Patchright create or reuse an isolated profile by this name; CloakBrowser uses the named profile defined in browser-fast.json.' },
           scope: { type: 'string', enum: ['interactive', 'compact', 'full', 'tabs'], default: 'interactive' },
           include_urls: { type: 'boolean', default: true },
           tab: { type: 'string', minLength: 1, description: 'Optional stable tab ID or CDP target ID to continue/select before observing. For managed Linux CloakBrowser, omit it to allocate an independent workspace; reuse the returned active_tab on later observations for the same task.' }
@@ -1724,7 +1749,7 @@ export function createBrowserFastServer({ browser } = {}) {
         type: 'object',
         properties: {
           browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
-          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
+          browser_backend: { type: 'string', enum: ['chrome', 'patchright', 'cloakbrowser'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
           browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding. Omit if observe returned null.' },
           tab: { type: 'string', minLength: 1, description: 'Required tab ID from the latest observe result. Execution validates that the pinned Agent Browser session is still on this exact tab and fails closed on mismatch; it does not switch tabs.' },
           actions: { type: 'array', items: ACTION_SCHEMA, minItems: 1, maxItems: 64 },
@@ -1743,7 +1768,7 @@ export function createBrowserFastServer({ browser } = {}) {
         type: 'object',
         properties: {
           browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
-          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
+          browser_backend: { type: 'string', enum: ['chrome', 'patchright', 'cloakbrowser'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
           browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding. Omit if observe returned null.' },
           tab: { type: 'string', minLength: 1, description: 'Required tab ID from the latest observe result. Validated fail-closed before inspecting.' },
           kind: { type: 'string', enum: ['console', 'errors', 'network', 'eval', 'vitals', 'screenshot', 'health'], description: 'Diagnostic operation to run on the pinned tab.' },

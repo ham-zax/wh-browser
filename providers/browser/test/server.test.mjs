@@ -25,7 +25,7 @@ test('browser facade adds locality and deployment path guidance without changing
   assert.deepEqual(tool.inputSchema.properties.format, upstream.inputSchema.properties.format);
   assert.match(tool.inputSchema.properties.filePath.description, /selected target.*OS temporary directory/i);
   assert.deepEqual(tool.inputSchema.properties.browser_target.enum, ['windows', 'linux']);
-  assert.deepEqual(tool.inputSchema.properties.browser_backend.enum, ['chrome', 'cloakbrowser']);
+  assert.deepEqual(tool.inputSchema.properties.browser_backend.enum, ['chrome', 'patchright', 'cloakbrowser']);
   assert.equal(tool.inputSchema.properties.browser_profile.maxLength, 64);
   assert.equal(upstream.inputSchema.properties.browser_target, undefined);
   assert.equal(upstream.inputSchema.properties.browser_backend, undefined);
@@ -72,7 +72,7 @@ test('browser router uses its configured default target, resolves Linux through 
   });
   const tools = await router.listTools();
   assert.deepEqual(tools[0].inputSchema.properties.browser_target.enum, ['windows', 'linux']);
-  assert.deepEqual(tools[0].inputSchema.properties.browser_backend.enum, ['chrome', 'cloakbrowser']);
+  assert.deepEqual(tools[0].inputSchema.properties.browser_backend.enum, ['chrome', 'patchright', 'cloakbrowser']);
 
   const windowsResult = await router.call({ tool: 'take_screenshot', arguments: { format: 'png' } });
   assert.strictEqual(windowsResult, imageResult);
@@ -166,8 +166,28 @@ test('browser router supports explicit Linux Chrome profiles and rejects ambiguo
   );
   await assert.rejects(
     router.call({ tool: 'list_pages', arguments: { browser_backend: 'firefox' } }),
-    /browser_backend must be chrome or cloakbrowser/
+    /browser_backend must be chrome, patchright, or cloakbrowser/
   );
+  await assert.rejects(
+    router.call({ tool: 'list_pages', arguments: { browser_target: 'windows', browser_backend: 'patchright' } }),
+    /patchright backend is supported on linux target only/
+  );
+
+  const prCalls = [];
+  const prRouter = new BrowserRouter({
+    childFactory: async (target, config) => {
+      prCalls.push({ target, config });
+      return { alive: true, async callTool(tool, a) { return { tool, a }; }, async close() {} };
+    },
+    env: { DISPLAY: ':0' },
+    defaultTarget: 'linux',
+    linuxBackendResolve: async ({ browser, profile }) => ({ browser, managed: true, profileName: profile ?? 'default' }),
+    patchrightEndpointResolve: async profileName => ({ browserUrl: `http://127.0.0.1:43210` })
+  });
+  await prRouter.call({ tool: 'list_pages', arguments: { browser_target: 'linux', browser_backend: 'patchright', browser_profile: 'dot' } });
+  assert.equal(prCalls[0].target, 'linux');
+  assert.match(prCalls[0].config.args.join(' '), /http:\/\/127\.0\.0\.1:43210/);
+  await prRouter.shutdown();
 
   const winCalls = [];
   const winRouter = new BrowserRouter({

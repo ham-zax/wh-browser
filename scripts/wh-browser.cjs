@@ -21,6 +21,7 @@ const STATE_HOME = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local
 const CONFIG_DIR = path.join(os.homedir(), ".config", "mcp-dev-bridge");
 const BROWSER_FAST_CONFIG = path.join(CONFIG_DIR, "browser-fast.json");
 const CLOAK_PROFILES_DIR = path.join(STATE_HOME, "mcp-dev-bridge", "cloakbrowser", "profiles");
+const PATCHRIGHT_PROFILES_DIR = path.join(STATE_HOME, "mcp-dev-bridge", "patchright", "profiles");
 const LOCAL_SERVERS_FILE = path.join(CONFIG_DIR, "local-servers.json");
 const OWNER_GUI_ENV_FILE = process.env.MCP_OWNER_ENV_FILE || path.join(CONFIG_DIR, "owner", "gui.env");
 const BROWSE_BIN = process.env.WH_BROWSE_BIN || path.join(os.homedir(), ".local", "bin", "browse");
@@ -326,8 +327,8 @@ function redactProxy(proxy) {
   return "<configured>";
 }
 
-async function profileLiveStatus(name) {
-  const portFile = path.join(CLOAK_PROFILES_DIR, name, "DevToolsActivePort");
+async function profileLiveStatus(name, profilesDir = CLOAK_PROFILES_DIR) {
+  const portFile = path.join(profilesDir, name, "DevToolsActivePort");
   if (!fs.existsSync(portFile)) return "stopped";
   const [rawPort] = safeRead(portFile).trim().split(/\r?\n/);
   const port = Number(rawPort);
@@ -365,7 +366,29 @@ async function handleProfileCommand(args) {
       geoip: p.geoip ?? false,
       status: await profileLiveStatus(key),
     })));
-    console.log(JSON.stringify({ default_browser: cfg.linux?.browser, default_profile: cfg.linux?.profile, profiles }, null, 2));
+    let patchrightNames = new Set(Object.keys(cfg.patchright?.profiles || {}));
+    try {
+      for (const entry of fs.readdirSync(PATCHRIGHT_PROFILES_DIR, { withFileTypes: true })) {
+        if (entry.isDirectory() && PROFILE_RE.test(entry.name)) patchrightNames.add(entry.name);
+      }
+    } catch {}
+    const patchright_profiles = await Promise.all([...patchrightNames].sort().map(async (key) => {
+      const p = cfg.patchright?.profiles?.[key] || {};
+      return {
+        name: key,
+        default: cfg.linux?.browser === "patchright" && (cfg.linux?.profile || "default") === key,
+        headless: p.headless ?? false,
+        channel: p.executablePath ? undefined : (p.channel ?? "chrome"),
+        proxy: redactProxy(p.proxy),
+        status: await profileLiveStatus(key, PATCHRIGHT_PROFILES_DIR),
+      };
+    }));
+    console.log(JSON.stringify({
+      default_browser: cfg.linux?.browser,
+      default_profile: cfg.linux?.profile,
+      profiles,
+      ...(patchright_profiles.length ? { patchright_profiles } : {}),
+    }, null, 2));
     return;
   }
   if (sub === "add") {
@@ -434,14 +457,27 @@ function handleProxyCommand(args) {
 async function handleOpenCommand(args) {
   let profile;
   let url;
-  for (const arg of args) {
-    if (!url && /^https?:\/\//i.test(arg)) url = arg;
+  let backend;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--backend" || arg === "-b") {
+      backend = args[++i];
+      if (!["chrome", "patchright", "cloakbrowser"].includes(backend)) {
+        throw new Error("--backend must be chrome, patchright, or cloakbrowser");
+      }
+    } else if (!url && /^https?:\/\//i.test(arg)) url = arg;
     else if (!profile) profile = validProfileName(arg);
     else if (!url) url = arg;
-    else throw new Error("usage: wh-browser open [profile] [url]");
+    else throw new Error("usage: wh-browser open [--backend chrome|patchright|cloakbrowser] [profile] [url]");
+  }
+  if (!backend) {
+    const cfg = readBrowserFastConfig();
+    backend = ["chrome", "patchright", "cloakbrowser"].includes(cfg?.linux?.browser)
+      ? cfg.linux.browser
+      : "cloakbrowser";
   }
   await ensure("fast");
-  const observeArgs = { browser_target: "linux", browser_backend: "cloakbrowser", scope: "compact" };
+  const observeArgs = { browser_target: "linux", browser_backend: backend, scope: "compact" };
   if (profile) observeArgs.browser_profile = profile;
   const obs = await call("fast", "tools/call", { name: "observe", arguments: observeArgs });
   if (obs.error || obs.result?.isError) {
@@ -456,7 +492,7 @@ async function handleOpenCommand(args) {
       name: "execute",
       arguments: {
         browser_target: "linux",
-        browser_backend: "cloakbrowser",
+        browser_backend: state.browser_backend || backend,
         ...(state.browser_profile ? { browser_profile: state.browser_profile } : {}),
         tab: activeTab,
         actions: [{ op: "navigate", url }],
@@ -472,6 +508,7 @@ async function handleOpenCommand(args) {
     finalUrl = execState.final_state?.origin || url;
   }
   console.log(JSON.stringify({
+    backend: state.browser_backend || backend,
     profile: state.browser_profile,
     active_tab: activeTab,
     url: finalUrl,

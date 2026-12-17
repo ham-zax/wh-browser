@@ -10,7 +10,7 @@ The launcher runs on Linux or WSL. Windows browser targets are selected from WSL
 
 | Tier | Choose it for | What it connects to |
 | --- | --- | --- |
-| **Fast** | Page discovery, interaction, health checks and waits | Managed Linux CloakBrowser or a configured Chrome or CloakBrowser target |
+| **Fast** | Page discovery, interaction, health checks and waits | Managed Linux Patchright or CloakBrowser, or a configured Chrome or CloakBrowser target |
 | **DevTools** | Network, console and performance diagnostics | Chrome DevTools MCP |
 | **Daily** | Tasks that need a signed-in everyday browser | A desktop browser paired with the separate Browse extension and relay |
 
@@ -107,19 +107,23 @@ A document change interrupts a DOM wait. Check the new page before rearming.
 ```bash
 wh-browser profile list
 wh-browser profile add work
+wh-browser open --backend patchright work https://example.com
 wh-browser open work https://example.com
-wh-browser fast observe '{"scope":"tabs","browser_target":"linux","browser_backend":"cloakbrowser","browser_profile":"work"}'
+wh-browser fast observe '{"scope":"tabs","browser_target":"linux","browser_backend":"patchright","browser_profile":"work"}'
 ```
 
-Choose an unused name when adding a profile. Keep the same target, backend
-and profile across clients. From WSL, select `browser_target:"windows"` with a
-configured Windows backend. The [sample config](config/browser-fast.example.json)
-shows the managed Linux defaults.
+Choose an unused name when adding a CloakBrowser profile. Linux `chrome` and
+`patchright` auto-create named persistent profiles on demand with no concurrent
+session cap. Keep the same target, backend and profile across clients. From WSL,
+select `browser_target:"windows"` with a configured Windows backend (`chrome` or
+`cloakbrowser`). The [sample config](config/browser-fast.example.json) shows the
+managed Linux defaults.
 
 | Location | Purpose |
 | --- | --- |
 | `~/.config/mcp-dev-bridge/browser-fast.json` | Targets, profiles and defaults |
-| `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles` | Persistent managed browser state. The default state root is `~/.local/state`. |
+| `$XDG_STATE_HOME/mcp-dev-bridge/patchright/profiles` | Persistent managed Patchright profiles (default state root `~/.local/state`) |
+| `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles` | Persistent managed CloakBrowser state (default state root `~/.local/state`) |
 | `$XDG_RUNTIME_DIR/wh-browser/fast.sock` | Per-user Fast daemon shared by CLI and MCP clients |
 
 Keep browser state and credentials private. Use the same OS user and runtime

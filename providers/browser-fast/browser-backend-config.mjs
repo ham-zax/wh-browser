@@ -181,8 +181,55 @@ function resolveChrome(profileName) {
   };
 }
 
+function resolvePatchright(config, requestedProfile) {
+  let profileName = requestedProfile;
+  if (profileName === undefined && config?.linux?.browser === 'patchright') {
+    profileName = config.linux.profile;
+  }
+  profileName = requiredProfileName(profileName ?? 'default', 'browser-fast Patchright profile');
+
+  let raw = {};
+  if (config?.patchright !== undefined) {
+    if (!isRecord(config.patchright)) throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config patchright must be an object');
+    rejectUnknownKeys(config.patchright, new Set(['profiles']), 'browser-fast config patchright');
+    if (config.patchright.profiles !== undefined) {
+      if (!isRecord(config.patchright.profiles)) throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config patchright.profiles must be an object');
+      if (config.patchright.profiles[profileName] !== undefined) {
+        if (!isRecord(config.patchright.profiles[profileName])) {
+          throw configError('BROWSER_FAST_CONFIG_INVALID', `patchright profile ${profileName} must be an object`);
+        }
+        raw = config.patchright.profiles[profileName];
+      }
+    }
+  }
+
+  rejectUnknownKeys(
+    raw,
+    new Set(['headless', 'channel', 'executablePath', 'proxy']),
+    `browser-fast config patchright.profiles.${profileName}`
+  );
+  const headless = optionalBoolean(raw.headless, `patchright profile ${profileName}.headless`) ?? false;
+  const channel = optionalString(raw.channel, `patchright profile ${profileName}.channel`);
+  const executablePath = optionalString(raw.executablePath, `patchright profile ${profileName}.executablePath`);
+  const proxy = optionalProxy(raw.proxy, `patchright profile ${profileName}.proxy`);
+
+  const profile = {
+    headless,
+    ...(executablePath !== undefined ? { executablePath } : { channel: channel ?? 'chrome' }),
+    ...(proxy === undefined ? {} : { proxy })
+  };
+
+  return {
+    browser: 'patchright',
+    managed: true,
+    profileName,
+    profile,
+    session: `mcp-browser-fast-linux-patchright-${profileName}`
+  };
+}
+
 function resolveManagedCloakBrowser(config, requestedProfile) {
-  rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', '_comment']), 'browser-fast config');
+  rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', 'patchright', '_comment']), 'browser-fast config');
   rejectUnknownKeys(config.linux, new Set(['browser', 'profile']), 'browser-fast config linux');
 
   let profileName = requestedProfile;
@@ -256,8 +303,8 @@ export async function resolveLinuxBrowserBackend({
   browser: requestedBrowser,
   profile: requestedProfile
 } = {}) {
-  if (requestedBrowser !== undefined && !['chrome', 'cloakbrowser'].includes(requestedBrowser)) {
-    throw configError('BROWSER_FAST_BACKEND_INVALID', 'browser backend must be chrome or cloakbrowser');
+  if (requestedBrowser !== undefined && !['chrome', 'patchright', 'cloakbrowser'].includes(requestedBrowser)) {
+    throw configError('BROWSER_FAST_BACKEND_INVALID', 'browser backend must be chrome, patchright, or cloakbrowser');
   }
   if (requestedProfile !== undefined) requiredProfileName(requestedProfile, 'browser profile');
   let stat;
@@ -267,6 +314,9 @@ export async function resolveLinuxBrowserBackend({
     if (error?.code === 'ENOENT') {
       if (requestedBrowser === 'cloakbrowser') {
         throw configError('BROWSER_FAST_CONFIG_UNAVAILABLE', 'managed CloakBrowser requires browser-fast configuration with at least one profile');
+      }
+      if (requestedBrowser === 'patchright') {
+        return resolvePatchright(null, requestedProfile);
       }
       return resolveChrome(requestedProfile);
     }
@@ -301,23 +351,30 @@ export async function resolveLinuxBrowserBackend({
     if (configuredBrowser === 'firefox') {
       throw configError(
         'UNSUPPORTED_BROWSER_BACKEND',
-        'Firefox does not expose Chromium CDP and Agent Browser cannot drive it; use chrome or cloakbrowser'
+        'Firefox does not expose Chromium CDP and Agent Browser cannot drive it; use chrome, patchright, or cloakbrowser'
       );
     }
     if (configuredBrowser === 'chrome') {
-      rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', '_comment']), 'browser-fast config');
+      rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', 'patchright', '_comment']), 'browser-fast config');
       rejectUnknownKeys(config.linux, new Set(['browser']), 'browser-fast config linux');
+    } else if (configuredBrowser === 'patchright') {
+      rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', 'patchright', '_comment']), 'browser-fast config');
+      rejectUnknownKeys(config.linux, new Set(['browser', 'profile']), 'browser-fast config linux');
+      if (config.linux.profile !== undefined) requiredProfileName(config.linux.profile, 'browser-fast config linux.profile');
     } else if (configuredBrowser === 'cloakbrowser') {
-      rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', '_comment']), 'browser-fast config');
+      rejectUnknownKeys(config, new Set(['version', 'linux', 'cloakbrowser', 'patchright', '_comment']), 'browser-fast config');
       rejectUnknownKeys(config.linux, new Set(['browser', 'profile']), 'browser-fast config linux');
       requiredProfileName(config.linux.profile, 'browser-fast config linux.profile');
     } else {
-      throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config linux.browser must be chrome, cloakbrowser, or firefox');
+      throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config linux.browser must be chrome, patchright, cloakbrowser, or firefox');
     }
 
     const browser = requestedBrowser ?? configuredBrowser;
     if (browser === 'chrome') {
       return resolveChrome(requestedProfile);
+    }
+    if (browser === 'patchright') {
+      return resolvePatchright(config, requestedProfile);
     }
     return resolveManagedCloakBrowser(config, requestedProfile);
   }
@@ -330,7 +387,7 @@ export async function resolveLinuxBrowserBackend({
   if (configuredBrowser === 'firefox') {
     throw configError(
       'UNSUPPORTED_BROWSER_BACKEND',
-      'Firefox does not expose Chromium CDP and Agent Browser cannot drive it; use chrome or cloakbrowser'
+      'Firefox does not expose Chromium CDP and Agent Browser cannot drive it; use chrome, patchright, or cloakbrowser'
     );
   }
   if (!['chrome', 'cloakbrowser'].includes(configuredBrowser)) {
@@ -339,6 +396,9 @@ export async function resolveLinuxBrowserBackend({
   const browser = requestedBrowser ?? configuredBrowser;
   if (browser === 'chrome') {
     return resolveChrome(requestedProfile);
+  }
+  if (browser === 'patchright') {
+    return resolvePatchright(null, requestedProfile);
   }
   if (configuredBrowser !== 'cloakbrowser' || requestedProfile !== undefined) {
     throw configError('BROWSER_FAST_BACKEND_INVALID', 'V1 CloakBrowser can only use its configured external cdpPort; use V2 for per-call managed CloakBrowser profiles');

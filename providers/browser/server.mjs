@@ -14,6 +14,7 @@ import {
   resolveLinuxBrowserBackend
 } from '../browser-fast/browser-backend-config.mjs';
 import { DEFAULT_CLOAKBROWSER_STATE_ROOT, readCloakBrowserEndpoint } from '../browser-fast/cloakbrowser-runtime.mjs';
+import { DEFAULT_PATCHRIGHT_STATE_ROOT, readPatchrightEndpoint } from '../browser-fast/patchright-runtime.mjs';
 import { ensureWindowsChrome } from './windows-chrome-runtime.mjs';
 
 export const CHROME_DEVTOOLS_MCP_VERSION = '1.14.0';
@@ -188,6 +189,22 @@ async function resolveCloakBrowserEndpoint(profileName) {
   return endpoint;
 }
 
+async function resolvePatchrightEndpoint(profileName) {
+  const profilesRoot = path.resolve(DEFAULT_PATCHRIGHT_STATE_ROOT, 'profiles');
+  const userDataDir = path.resolve(profilesRoot, profileName);
+  if (path.dirname(userDataDir) !== profilesRoot) {
+    throw browserError('INVALID_ARGUMENT', `invalid Patchright profile: ${profileName}`);
+  }
+  const endpoint = await readPatchrightEndpoint(userDataDir, { allowMissing: true });
+  if (!endpoint) {
+    throw browserError(
+      'LINUX_BROWSER_NOT_RUNNING',
+      `managed Patchright profile ${profileName} is not active; start it once through browser-fast with browser_target "linux", browser_backend "patchright" and browser_profile "${profileName}", then retry browser-devtools with the same selectors`
+    );
+  }
+  return endpoint;
+}
+
 export function addBrowserTarget(tool, { defaultTarget } = {}) {
   const inputSchema = tool.inputSchema ?? { type: 'object' };
   if (inputSchema.type !== undefined && inputSchema.type !== 'object') {
@@ -226,14 +243,14 @@ export function addBrowserTarget(tool, { defaultTarget } = {}) {
         },
         [BROWSER_BACKEND_FIELD]: {
           type: 'string',
-          enum: ['chrome', 'cloakbrowser'],
-          description: 'Select Chrome or CloakBrowser. Omit for the host default.'
+          enum: ['chrome', 'patchright', 'cloakbrowser'],
+          description: 'Select Chrome, Patchright, or CloakBrowser. Omit for the host default.'
         },
         [BROWSER_PROFILE_FIELD]: {
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: 'Optional named persistent profile. On Linux, browser_backend must be explicit when this field is set (chrome auto-creates named profiles; cloakbrowser uses pre-defined profiles).'
+          description: 'Optional named persistent profile. On Linux, browser_backend must be explicit when this field is set (chrome and patchright auto-create named profiles; cloakbrowser uses pre-defined profiles).'
         }
       }
     }
@@ -310,6 +327,7 @@ export class BrowserRouter {
     env = process.env,
     linuxBackendResolve = resolveLinuxBrowserBackend,
     cloakbrowserEndpointResolve = resolveCloakBrowserEndpoint,
+    patchrightEndpointResolve = resolvePatchrightEndpoint,
     windowsChromeEnsure = ensureWindowsChrome,
     linuxChromeProfilesRoot = DEFAULT_LINUX_CHROME_PROFILES_ROOT,
     // Resolved once so an invalid MCP_BROWSER_DEFAULT_TARGET fails at startup.
@@ -325,6 +343,7 @@ export class BrowserRouter {
     this.defaultTarget = defaultTarget;
     this.linuxBackendResolve = linuxBackendResolve;
     this.cloakbrowserEndpointResolve = cloakbrowserEndpointResolve;
+    this.patchrightEndpointResolve = patchrightEndpointResolve;
     this.windowsChromeEnsure = windowsChromeEnsure;
     this.linuxChromeProfilesRoot = linuxChromeProfilesRoot;
     this.children = new Map();
@@ -373,7 +392,7 @@ export class BrowserRouter {
     if (profile !== undefined && browserBackend === undefined) {
       throw browserError(
         'INVALID_ARGUMENT',
-        'browser_profile requires an explicit browser_backend for Linux: pass browser_backend: "chrome" (auto-creates named profiles) or browser_backend: "cloakbrowser" (uses profiles defined in ~/.config/mcp-dev-bridge/browser-fast.json)'
+        'browser_profile requires an explicit browser_backend for Linux: pass browser_backend: "chrome", browser_backend: "patchright" (auto-create named profiles), or browser_backend: "cloakbrowser" (uses profiles defined in ~/.config/mcp-dev-bridge/browser-fast.json)'
       );
     }
 
@@ -391,6 +410,14 @@ export class BrowserRouter {
       const endpoint = await this.cloakbrowserEndpointResolve(selected.profileName);
       return {
         key: `linux:cloakbrowser:${selected.profileName}`,
+        identity: endpoint.browserUrl,
+        config: childConfig('linux', this.env, [], { browserUrl: endpoint.browserUrl })
+      };
+    }
+    if (selected.browser === 'patchright') {
+      const endpoint = await this.patchrightEndpointResolve(selected.profileName);
+      return {
+        key: `linux:patchright:${selected.profileName}`,
         identity: endpoint.browserUrl,
         config: childConfig('linux', this.env, [], { browserUrl: endpoint.browserUrl })
       };
@@ -468,8 +495,11 @@ export class BrowserRouter {
 
   async windowsRoute(browserBackend, browserProfile) {
     const profile = browserProfileName(browserProfile);
+    if (browserBackend === 'patchright') {
+      throw browserError('UNSUPPORTED_BROWSER_BACKEND', 'patchright backend is supported on linux target only; use chrome or cloakbrowser on windows');
+    }
     if (browserBackend !== undefined && !['chrome', 'cloakbrowser'].includes(browserBackend)) {
-      throw browserError('INVALID_ARGUMENT', 'browser_backend must be chrome or cloakbrowser');
+      throw browserError('INVALID_ARGUMENT', 'browser_backend must be chrome, patchright, or cloakbrowser');
     }
     if (browserBackend === undefined && profile === undefined) {
       return { key: 'windows' };

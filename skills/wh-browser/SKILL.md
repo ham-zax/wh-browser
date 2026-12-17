@@ -28,9 +28,9 @@ wh-browser status                                    # check daemon and relay st
 wh-browser <fast|devtools|daily> tools                # Daily lists Browse commands
 wh-browser <fast|devtools|daily> schema <tool>        # Daily shows command help
 wh-browser <fast|devtools|daily> <tool> '<json>'      # call; use '-' to read JSON from stdin
-wh-browser profile list|add|remove ...          # manage CloakBrowser profiles
+wh-browser profile list|add|remove ...          # manage CloakBrowser profiles & inspect Patchright profiles
 wh-browser proxy set <profile> <url|off>        # set or clear a profile proxy
-wh-browser open [profile] [url]                 # open visible CloakBrowser for manual login
+wh-browser open [--backend chrome|patchright|cloakbrowser] [profile] [url]  # open visible browser for manual login
 ```
 Output is the tool's text (usually JSON) — pipe through `jq` to keep context small.
 Exit code 1 on tool error.
@@ -70,7 +70,9 @@ you create.
 ## Fast and DevTools targets
 | Target | Args | Notes |
 |---|---|---|
-| **Linux CloakBrowser (V2, WSLg)** | `"browser_target":"linux","browser_backend":"cloakbrowser","browser_profile":"x-main"` | Default on this WSL workstation (`MCP_BROWSER_DEFAULT_TARGET=linux` in `owner/gui.env`). Stealth browser with persistent profiles, humanized input, and optional per-profile `proxy`/`geoip`. `devtools` attaches after `fast` starts the profile. |
+| **Linux Patchright (V2, WSLg)** | `"browser_target":"linux","browser_backend":"patchright","browser_profile":"default"` | Default on this WSL workstation (`MCP_BROWSER_DEFAULT_TARGET=linux` in `owner/gui.env`). Open-source patched Playwright driving stock Chrome (`channel: "chrome"`), auto-creating named persistent profiles under `$XDG_STATE_HOME/mcp-dev-bridge/patchright/profiles` with **no concurrent session limit** and full `watch`/`health`/`devtools` support. |
+| **Linux CloakBrowser (V2, WSLg)** | `"browser_target":"linux","browser_backend":"cloakbrowser","browser_profile":"x-main"` | Stealth Chromium with persistent profiles (`x-main`, `sl-us`, `dot`), humanized input, and optional per-profile `proxy`/`geoip`. Free license allows 1 concurrent profile; pass `browser_profile` explicitly. `devtools` attaches after `fast` starts the profile. |
+| **Linux Chrome (WSLg)** | `"browser_target":"linux","browser_backend":"chrome","browser_profile":"work"` | Stock Google Chrome with auto-created persistent profiles under `$XDG_STATE_HOME/mcp-dev-bridge/chrome-profiles` and no concurrent session limit. |
 | **Linux External CDP (V1, headless server)** | `"browser_target":"linux","browser_backend":"cloakbrowser"` (omit `browser_profile`) | Used when `browser-fast.json` has `version: 1` (`cdpPort: 9222`, e.g. headless ARM server). Never pass `browser_profile` on V1. |
 | **Windows Chrome / CloakBrowser** | `"browser_target":"windows"` (optional `"browser_backend":"cloakbrowser"`) | Dedicated MCP Chrome or native `win32-x64` CloakBrowser on Windows; reaches Windows-side localhost/GPU directly. |
 
