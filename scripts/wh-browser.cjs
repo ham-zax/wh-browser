@@ -126,13 +126,33 @@ async function daemon(tier) {
   const req = (method, params) => new Promise((res) => {
     const n = ++id; pending.set(n, res); send({ jsonrpc: "2.0", id: n, method, params });
   });
-  let idle, activeCalls = 0;
-  const shutdown = () => { try { fs.unlinkSync(sock(tier)); } catch {} child.kill(); process.exit(0); };
+  let idle, killTimer, activeCalls = 0;
+  const clients = new Set();
+  const stoppingClients = new Set();
+  // Keep the socket bound while the provider closes managed browsers. Otherwise
+  // another CLI can start a replacement against a profile still being closed.
+  const shutdown = () => {
+    if (killTimer) return;
+    clearTimeout(idle);
+    killTimer = setTimeout(() => child.kill("SIGKILL"), 5000);
+    child.kill("SIGTERM");
+  };
   const touch = () => {
     clearTimeout(idle);
-    if (!activeCalls) idle = setTimeout(() => { if (!activeCalls) shutdown(); }, IDLE_MS);
+    if (server.listening && !killTimer && !activeCalls) idle = setTimeout(shutdown, IDLE_MS);
   };
-  child.on("exit", () => { try { fs.unlinkSync(sock(tier)); } catch {} process.exit(1); });
+  child.once("exit", (code, signal) => {
+    clearTimeout(idle);
+    clearTimeout(killTimer);
+    server.close();
+    const clean = killTimer && code === 0;
+    process.exitCode = clean ? 0 : 1;
+    const reply = clean ? {} : { error: { message: `${tier} provider exited during shutdown (${signal || code})` } };
+    for (const c of clients) {
+      if (stoppingClients.has(c)) c.end(JSON.stringify(reply) + "\n");
+      else c.destroy();
+    }
+  });
   process.on("SIGTERM", shutdown);
 
   const ready = req("initialize", { protocolVersion: "2025-06-18", capabilities: {},
@@ -140,6 +160,8 @@ async function daemon(tier) {
     .then(() => send({ jsonrpc: "2.0", method: "notifications/initialized" }));
 
   const server = net.createServer((c) => {
+    clients.add(c);
+    c.once("close", () => { clients.delete(c); stoppingClients.delete(c); });
     let data = "";
     c.on("error", () => {});
     c.on("data", async (d) => {
@@ -166,7 +188,11 @@ async function daemon(tier) {
           c.end(JSON.stringify({ error: { message: mismatch } }) + "\n");
           return;
         }
-        if (method === "shutdown") { if (!c.destroyed) c.end("{}\n"); return shutdown(); }
+        if (method === "shutdown") {
+          stoppingClients.add(c);
+          return shutdown();
+        }
+        if (killTimer) return c.end(JSON.stringify({ error: { message: "WH Browser is stopping" } }) + "\n");
         // One request per socket. Only the daemon knows the child's JSON-RPC id.
         c.removeAllListeners("data");
         activeCalls++;
@@ -183,13 +209,13 @@ async function daemon(tier) {
         };
         c.once("close", () => {
           const sent = pending.has(requestId);
-          if (finish() && sent) {
+          if (finish() && sent && server.listening && !killTimer) {
             send({ jsonrpc: "2.0", method: "notifications/cancelled",
               params: { requestId, reason: "client disconnected" } });
           }
         });
         await ready;
-        if (finished || c.destroyed) return;
+        if (finished || c.destroyed || killTimer) return;
         pending.set(requestId, reply => {
           if (finish() && !c.destroyed) c.end(JSON.stringify(reply) + "\n");
         });
@@ -559,8 +585,16 @@ async function main() {
   if (tier === "proxy") return handleProxyCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "open" || tier === "login") return handleOpenCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (cmd === "stop") {
-    for (const t of tier === "all" ? Object.keys(servers) : [tier])
-      if (await alive(t)) await call(t, "shutdown", {}).catch(() => {});
+    for (const t of tier === "all" ? Object.keys(servers) : [tier]) {
+      if (!(await alive(t))) continue;
+      try {
+        const reply = await call(t, "shutdown", {});
+        if (reply.error) throw new Error(reply.error.message);
+      } catch (error) {
+        console.error(`${t} stop failed: ${error.message}`);
+        process.exitCode = 1;
+      }
+    }
     return;
   }
   if (!servers[tier] || !cmd) {
