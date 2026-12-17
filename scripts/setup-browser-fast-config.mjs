@@ -20,9 +20,9 @@ function isRecord(value) {
 
 function isCurrentMaintainedConfig(config) {
   return config?.version === 2
-    && config?.linux?.browser === 'cloakbrowser'
-    && config?.linux?.profile === 'x-main'
-    && isRecord(config?.cloakbrowser?.profiles?.['x-main']);
+    && config?.linux?.browser === 'patchright'
+    && config?.linux?.profile === 'default'
+    && isRecord(config?.patchright?.profiles?.default);
 }
 
 async function readOwnedConfig(configFile) {
@@ -98,7 +98,7 @@ async function main() {
   }
 
   if (isCurrentMaintainedConfig(existing)) {
-    process.stdout.write(`browser-fast config already uses maintained cloakbrowser/x-main policy: ${configFile}\n`);
+    process.stdout.write(`browser-fast config already uses maintained patchright/default policy: ${configFile}\n`);
     return;
   }
 

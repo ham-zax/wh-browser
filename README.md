@@ -112,9 +112,11 @@ wh-browser open work https://example.com
 wh-browser fast observe '{"scope":"tabs","browser_target":"linux","browser_backend":"patchright","browser_profile":"work"}'
 ```
 
-Choose an unused name when adding a CloakBrowser profile. Linux `chrome` and
-`patchright` auto-create named persistent profiles on demand with no concurrent
-session cap. Keep the same target, backend and profile across clients. From WSL,
+Choose an unused name when adding a profile. Linux `patchright` (default)
+and `chrome` auto-create named persistent profiles on demand with no concurrent
+session cap; Patchright applies stealth launch flags and behavioral
+humanization (`humanize: true`, `humanPreset: "default" | "careful"`) by
+default. Keep the same target, backend and profile across clients. From WSL,
 select `browser_target:"windows"` with a configured Windows backend (`chrome` or
 `cloakbrowser`). The [sample config](config/browser-fast.example.json) shows the
 managed Linux defaults.

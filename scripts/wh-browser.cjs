@@ -293,7 +293,8 @@ function readBrowserFastConfig() {
   if (!fs.existsSync(BROWSER_FAST_CONFIG)) {
     return {
       version: 2,
-      linux: { browser: "cloakbrowser", profile: "x-main" },
+      linux: { browser: "patchright", profile: "default" },
+      patchright: { profiles: { default: { headless: false, humanize: true, humanPreset: "default", channel: "chrome" } } },
       cloakbrowser: { profiles: { "x-main": { headless: false, humanize: true } } },
     };
   }
@@ -378,6 +379,8 @@ async function handleProfileCommand(args) {
         name: key,
         default: cfg.linux?.browser === "patchright" && (cfg.linux?.profile || "default") === key,
         headless: p.headless ?? false,
+        humanize: p.humanize ?? true,
+        humanPreset: p.humanPreset ?? "default",
         channel: p.executablePath ? undefined : (p.channel ?? "chrome"),
         proxy: redactProxy(p.proxy),
         status: await profileLiveStatus(key, PATCHRIGHT_PROFILES_DIR),
@@ -393,36 +396,72 @@ async function handleProfileCommand(args) {
   }
   if (sub === "add") {
     validProfileName(name);
-    const cfg = requireV2CloakConfig();
-    if (cfg.cloakbrowser.profiles[name]) throw new Error(`Profile already exists: ${name}`);
+    const cfg = readBrowserFastConfig();
+    if (cfg.version !== 2) throw new Error(`Expected V2 config at ${BROWSER_FAST_CONFIG}`);
+    let backend = cfg.linux?.browser === "patchright" ? "patchright" : "cloakbrowser";
     const entry = { headless: false, humanize: true };
     let setDefault = false;
     for (let i = 0; i < rest.length; i += 1) {
       const flag = rest[i];
-      if (flag === "--headless") entry.headless = true;
+      if (flag === "--backend" || flag === "-b") {
+        backend = rest[++i];
+        if (!["patchright", "cloakbrowser"].includes(backend)) throw new Error("--backend must be patchright or cloakbrowser");
+      } else if (flag === "--headless") entry.headless = true;
       else if (flag === "--no-humanize") entry.humanize = false;
-      else if (flag === "--geoip") entry.geoip = true;
+      else if (flag === "--human-preset") {
+        entry.humanPreset = rest[++i];
+        if (!["default", "careful"].includes(entry.humanPreset)) throw new Error("--human-preset must be default or careful");
+      } else if (flag === "--geoip") entry.geoip = true;
       else if (flag === "--default") setDefault = true;
       else if (flag === "--proxy") { entry.proxy = rest[++i]; if (!entry.proxy) throw new Error("--proxy requires a URL"); }
       else throw new Error(`Unknown flag: ${flag}`);
     }
-    cfg.cloakbrowser.profiles[name] = entry;
-    if (setDefault) cfg.linux = { browser: "cloakbrowser", profile: name };
+    if (backend === "patchright") {
+      if (entry.geoip) throw new Error("--geoip is supported on cloakbrowser profiles only");
+      entry.humanPreset ??= "default";
+      entry.channel = "chrome";
+      cfg.patchright ??= { profiles: {} };
+      cfg.patchright.profiles ??= {};
+      if (cfg.patchright.profiles[name]) throw new Error(`Profile already exists: ${name}`);
+      cfg.patchright.profiles[name] = entry;
+    } else {
+      cfg.cloakbrowser ??= { profiles: {} };
+      cfg.cloakbrowser.profiles ??= {};
+      if (cfg.cloakbrowser.profiles[name]) throw new Error(`Profile already exists: ${name}`);
+      cfg.cloakbrowser.profiles[name] = entry;
+    }
+    if (setDefault) cfg.linux = { browser: backend, profile: name };
     writeBrowserFastConfig(cfg);
-    console.log(JSON.stringify({ added: name, default: setDefault, profile: { ...entry, proxy: redactProxy(entry.proxy) } }, null, 2));
+    console.log(JSON.stringify({ added: name, backend, default: setDefault, profile: { ...entry, proxy: redactProxy(entry.proxy) } }, null, 2));
     return;
   }
   if (sub === "remove") {
     validProfileName(name);
-    const cfg = requireV2CloakConfig();
-    if (!cfg.cloakbrowser.profiles[name]) throw new Error(`Profile not found: ${name}`);
-    if (cfg.linux?.profile === name) throw new Error(`Cannot remove active default profile ${name}`);
-    delete cfg.cloakbrowser.profiles[name];
+    let backend;
+    for (let i = 0; i < rest.length; i += 1) {
+      const flag = rest[i];
+      if (flag === "--backend" || flag === "-b") {
+        backend = rest[++i];
+        if (!["patchright", "cloakbrowser"].includes(backend)) throw new Error("--backend must be patchright or cloakbrowser");
+      } else throw new Error(`Unknown flag: ${flag}`);
+    }
+    const cfg = readBrowserFastConfig();
+    if (cfg.version !== 2) throw new Error(`Expected V2 config at ${BROWSER_FAST_CONFIG}`);
+    if (!backend) {
+      const inPr = Boolean(cfg.patchright?.profiles?.[name]);
+      const inCb = Boolean(cfg.cloakbrowser?.profiles?.[name]);
+      if (inPr && inCb) throw new Error(`Profile ${name} exists in both patchright and cloakbrowser; pass --backend`);
+      backend = inPr ? "patchright" : "cloakbrowser";
+    }
+    const bucket = cfg[backend]?.profiles;
+    if (!bucket?.[name]) throw new Error(`Profile not found: ${name}`);
+    if (cfg.linux?.browser === backend && cfg.linux?.profile === name) throw new Error(`Cannot remove active default profile ${name}`);
+    delete bucket[name];
     writeBrowserFastConfig(cfg);
-    console.log(JSON.stringify({ removed: name }, null, 2));
+    console.log(JSON.stringify({ removed: name, backend }, null, 2));
     return;
   }
-  throw new Error("usage: wh-browser profile <list|add <name> [--headless] [--no-humanize] [--proxy URL] [--geoip] [--default]|remove <name>>");
+  throw new Error("usage: wh-browser profile <list|add <name> [--backend patchright|cloakbrowser] [--headless] [--no-humanize] [--human-preset default|careful] [--proxy URL] [--geoip] [--default]|remove <name> [--backend patchright|cloakbrowser]>");
 }
 
 function handleProxyCommand(args) {

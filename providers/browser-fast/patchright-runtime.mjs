@@ -2,11 +2,14 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'patchright';
+import { patchContext, resolveConfig } from 'cloakbrowser/human';
 import { readCloakBrowserEndpoint } from './cloakbrowser-runtime.mjs';
 
 const STARTUP_TIMEOUT_MS = 30000;
 const STATE_BASE = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
 export const DEFAULT_PATCHRIGHT_STATE_ROOT = path.join(STATE_BASE, 'mcp-dev-bridge', 'patchright');
+
+export const PATCHRIGHT_IGNORE_DEFAULT_ARGS = ['--enable-automation', '--enable-unsafe-swiftshader'];
 
 function runtimeError(code, message, cause) {
   const error = new Error(`${code}: ${message}`, cause ? { cause } : undefined);
@@ -45,13 +48,65 @@ function runtimeHealthy(runtime) {
   }
 }
 
+export function buildPatchrightLaunchOptions(profile = {}) {
+  const {
+    headless = false,
+    channel,
+    executablePath,
+    proxy,
+    locale,
+    timezone,
+    extensions,
+    stealthArgs = true
+  } = profile;
+
+  const args = [];
+  if (stealthArgs !== false) {
+    args.push('--disable-blink-features=AutomationControlled');
+    if (!headless || process.platform === 'win32') {
+      args.push('--ignore-gpu-blocklist');
+    }
+    if (!headless) {
+      args.push('--start-maximized');
+    }
+  }
+  if (locale) {
+    args.push(`--lang=${locale}`);
+  }
+  if (Array.isArray(extensions) && extensions.length > 0) {
+    const joined = extensions.map(ext => path.resolve(ext)).join(',');
+    args.push(`--load-extension=${joined}`, `--disable-extensions-except=${joined}`);
+  }
+  args.push(
+    '--class=google-chrome',
+    '--remote-debugging-port=0',
+    '--remote-debugging-address=127.0.0.1'
+  );
+
+  return {
+    headless,
+    viewport: null,
+    ignoreDefaultArgs: [...PATCHRIGHT_IGNORE_DEFAULT_ARGS],
+    ...(executablePath ? { executablePath } : { channel: channel ?? 'chrome' }),
+    ...(proxy === undefined ? {} : { proxy: typeof proxy === 'string' ? { server: proxy } : proxy }),
+    ...(timezone ? { env: { ...process.env, TZ: timezone } } : {}),
+    args
+  };
+}
+
+function defaultHumanizeContext(context, { humanPreset = 'default' } = {}) {
+  patchContext(context, resolveConfig(humanPreset));
+}
+
 export class ManagedPatchrightRuntime {
   constructor({
     stateRoot = DEFAULT_PATCHRIGHT_STATE_ROOT,
-    launch = (userDataDir, options) => chromium.launchPersistentContext(userDataDir, options)
+    launch = (userDataDir, options) => chromium.launchPersistentContext(userDataDir, options),
+    humanizeContext = defaultHumanizeContext
   } = {}) {
     this.stateRoot = stateRoot;
     this.launch = launch;
+    this.humanizeContext = humanizeContext;
     this.runtimes = new Map();
     this.launches = new Map();
     this.closed = false;
@@ -100,22 +155,15 @@ export class ManagedPatchrightRuntime {
 
       let context;
       try {
-        const { headless = false, channel, executablePath, proxy } = backend.profile ?? {};
-        const launchOptions = {
-          headless,
-          viewport: null,
-          ...(executablePath ? { executablePath } : { channel: channel ?? 'chrome' }),
-          ...(proxy === undefined ? {} : { proxy: typeof proxy === 'string' ? { server: proxy } : proxy }),
-          args: [
-            '--class=google-chrome',
-            '--remote-debugging-port=0',
-            '--remote-debugging-address=127.0.0.1'
-          ]
-        };
+        const profile = backend.profile ?? {};
+        const launchOptions = buildPatchrightLaunchOptions(profile);
         context = await this.launch(userDataDir, launchOptions);
         if (this.closed) {
           await context.close().catch(() => {});
           throw runtimeError('PATCHRIGHT_RUNTIME_CLOSED', 'managed Patchright runtime is shut down');
+        }
+        if (profile.humanize !== false) {
+          await this.humanizeContext(context, { humanPreset: profile.humanPreset ?? 'default' });
         }
         const endpoint = await waitForEndpoint(userDataDir);
         if (this.closed) {

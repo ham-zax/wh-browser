@@ -1,9 +1,19 @@
 {
-  "_comment": "Keep managed CloakBrowser x-main as the shared Linux default. Select Chrome per call without rewriting this file. For explicit isolation, send browser_profile with browser_backend; Chrome creates persistent named profiles, while CloakBrowser names must be defined below.",
+  "_comment": "Use managed Patchright (default profile, stealth + humanization enabled) as the shared Linux default for unlimited concurrent profiles. Select Chrome or CloakBrowser per call without rewriting this file. For explicit isolation, send browser_profile with browser_backend; Patchright and Chrome auto-create persistent named profiles, while CloakBrowser names must be defined below.",
   "version": 2,
   "linux": {
-    "browser": "cloakbrowser",
-    "profile": "x-main"
+    "browser": "patchright",
+    "profile": "default"
+  },
+  "patchright": {
+    "profiles": {
+      "default": {
+        "headless": false,
+        "humanize": true,
+        "humanPreset": "default",
+        "channel": "chrome"
+      }
+    }
   },
   "cloakbrowser": {
     "profiles": {

@@ -648,8 +648,25 @@ export class AgentBrowserRunner {
       }
 
       if (op === 'mouse' && command[1] === 'wheel') {
-        await page.mouse.wheel(Number(command[3]), Number(command[2]));
-        return { command, success: true, error: null, result: { delta_y: Number(command[2]), delta_x: Number(command[3]) } };
+        const deltaY = Number(command[2]);
+        const deltaX = Number(command[3]);
+        if (humanize && (Math.abs(deltaX) > 120 || Math.abs(deltaY) > 120)) {
+          const steps = Math.min(12, Math.max(2, Math.ceil(Math.max(Math.abs(deltaX), Math.abs(deltaY)) / 100)));
+          let remX = deltaX;
+          let remY = deltaY;
+          for (let i = 0; i < steps; i += 1) {
+            const left = steps - i;
+            const stepX = left === 1 ? remX : Math.round(remX / left);
+            const stepY = left === 1 ? remY : Math.round(remY / left);
+            remX -= stepX;
+            remY -= stepY;
+            await page.mouse.wheel(stepX, stepY);
+            if (left > 1) await localDelay(35 + Math.random() * 45);
+          }
+        } else {
+          await page.mouse.wheel(deltaX, deltaY);
+        }
+        return { command, success: true, error: null, result: { delta_y: deltaY, delta_x: deltaX } };
       }
 
       if (op === 'press') {
@@ -1743,7 +1760,7 @@ export function createBrowserFastServer({ browser } = {}) {
     },
     {
       name: 'execute',
-      description: 'Execute multiple mechanical browser actions locally in one call, including hover, wheel scroll, drag, and upload by logical approved artifact name rather than raw filesystem paths. Managed CloakBrowser routes supported input through its humanized Playwright layer while Agent Browser keeps refs and tab identity. After a click, exactly one new tab is followed before later actions only when Chromium verifies its opener is the clicked tab; multiple new tabs or unverifiable ownership stop the sequence without guessing. Defaults to fail-fast, never auto-retries, and reports completed/failed/unknown/not-run steps plus final compact state so partial step outcomes are explicit.',
+      description: 'Execute multiple mechanical browser actions locally in one call, including hover, wheel scroll, drag, and upload by logical approved artifact name rather than raw filesystem paths. Managed Patchright and CloakBrowser route supported input through their humanized Playwright layer while Agent Browser keeps refs and tab identity. After a click, exactly one new tab is followed before later actions only when Chromium verifies its opener is the clicked tab; multiple new tabs or unverifiable ownership stop the sequence without guessing. Defaults to fail-fast, never auto-retries, and reports completed/failed/unknown/not-run steps plus final compact state so partial step outcomes are explicit.',
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       inputSchema: {
         type: 'object',

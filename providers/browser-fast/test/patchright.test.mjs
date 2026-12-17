@@ -4,11 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { resolveLinuxBrowserBackend } from '../browser-backend-config.mjs';
-import { ManagedPatchrightRuntime } from '../patchright-runtime.mjs';
+import {
+  ManagedPatchrightRuntime,
+  PATCHRIGHT_IGNORE_DEFAULT_ARGS,
+  buildPatchrightLaunchOptions
+} from '../patchright-runtime.mjs';
 import { readPage } from '../page-watch.mjs';
 import { AgentBrowserRunner, FastBrowser } from '../server.mjs';
 
-test('resolveLinuxBrowserBackend supports patchright with auto-created profiles and optional config overrides', async () => {
+test('resolveLinuxBrowserBackend defaults patchright to stealth + humanized profiles with overrides', async () => {
   const missing = await resolveLinuxBrowserBackend({
     configFile: '/nonexistent/browser-fast.json',
     browser: 'patchright',
@@ -18,7 +22,7 @@ test('resolveLinuxBrowserBackend supports patchright with auto-created profiles 
     browser: 'patchright',
     managed: true,
     profileName: 'work',
-    profile: { headless: false, channel: 'chrome' },
+    profile: { headless: false, humanize: true, humanPreset: 'default', channel: 'chrome' },
     session: 'mcp-browser-fast-linux-patchright-work'
   });
 
@@ -31,7 +35,18 @@ test('resolveLinuxBrowserBackend supports patchright with auto-created profiles 
       cloakbrowser: { profiles: { 'x-main': { headless: false, humanize: true } } },
       patchright: {
         profiles: {
-          quiet: { headless: true, proxy: 'http://127.0.0.1:8080' }
+          quiet: {
+            headless: true,
+            humanize: true,
+            humanPreset: 'careful',
+            locale: 'en-US',
+            timezone: 'America/New_York',
+            proxy: 'http://127.0.0.1:8080'
+          },
+          raw: {
+            humanize: false,
+            stealthArgs: false
+          }
         }
       }
     }));
@@ -40,11 +55,28 @@ test('resolveLinuxBrowserBackend supports patchright with auto-created profiles 
     assert.equal(autoDefault.browser, 'patchright');
     assert.equal(autoDefault.managed, true);
     assert.equal(autoDefault.profileName, 'default');
-    assert.deepEqual(autoDefault.profile, { headless: false, channel: 'chrome' });
+    assert.deepEqual(autoDefault.profile, {
+      headless: false,
+      humanize: true,
+      humanPreset: 'default',
+      channel: 'chrome'
+    });
 
     const configured = await resolveLinuxBrowserBackend({ configFile: file, browser: 'patchright', profile: 'quiet' });
     assert.equal(configured.profileName, 'quiet');
-    assert.deepEqual(configured.profile, { headless: true, channel: 'chrome', proxy: 'http://127.0.0.1:8080' });
+    assert.deepEqual(configured.profile, {
+      headless: true,
+      humanize: true,
+      humanPreset: 'careful',
+      channel: 'chrome',
+      locale: 'en-US',
+      timezone: 'America/New_York',
+      proxy: 'http://127.0.0.1:8080'
+    });
+
+    const rawProfile = await resolveLinuxBrowserBackend({ configFile: file, browser: 'patchright', profile: 'raw' });
+    assert.equal(rawProfile.profile.humanize, false);
+    assert.equal(rawProfile.profile.stealthArgs, false);
 
     await fs.writeFile(file, JSON.stringify({
       version: 2,
@@ -53,9 +85,34 @@ test('resolveLinuxBrowserBackend supports patchright with auto-created profiles 
     const defaultBackend = await resolveLinuxBrowserBackend({ configFile: file });
     assert.equal(defaultBackend.browser, 'patchright');
     assert.equal(defaultBackend.profileName, 'main');
+    assert.equal(defaultBackend.profile.humanize, true);
+    assert.equal(defaultBackend.profile.humanPreset, 'default');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test('buildPatchrightLaunchOptions sets stealth args, hardware GPU flags, locale and TZ without CDP overrides', () => {
+  const headed = buildPatchrightLaunchOptions({
+    headless: false,
+    locale: 'en-GB',
+    timezone: 'Europe/London',
+    proxy: 'http://127.0.0.1:8080'
+  });
+  assert.equal(headed.headless, false);
+  assert.equal(headed.viewport, null);
+  assert.equal(headed.channel, 'chrome');
+  assert.deepEqual(headed.ignoreDefaultArgs, PATCHRIGHT_IGNORE_DEFAULT_ARGS);
+  assert.ok(headed.args.includes('--disable-blink-features=AutomationControlled'));
+  assert.ok(headed.args.includes('--ignore-gpu-blocklist'));
+  assert.ok(headed.args.includes('--start-maximized'));
+  assert.ok(headed.args.includes('--lang=en-GB'));
+  assert.equal(headed.env?.TZ, 'Europe/London');
+  assert.deepEqual(headed.proxy, { server: 'http://127.0.0.1:8080' });
+
+  const minimal = buildPatchrightLaunchOptions({ headless: true, stealthArgs: false });
+  assert.equal(minimal.args.includes('--start-maximized'), false);
+  assert.equal(minimal.args.includes('--disable-blink-features=AutomationControlled'), false);
 });
 
 test('FastBrowser routes patchright through ManagedPatchrightRuntime with isolated claims and rejects windows patchright', async () => {
@@ -94,7 +151,7 @@ test('FastBrowser routes patchright through ManagedPatchrightRuntime with isolat
       browser: browser ?? 'patchright',
       managed: true,
       profileName: profile ?? 'default',
-      profile: { headless: true, channel: 'chrome' },
+      profile: { headless: true, humanize: true, humanPreset: 'default', channel: 'chrome' },
       session: `mcp-browser-fast-linux-${browser ?? 'patchright'}-${profile ?? 'default'}`
     }),
     cloakbrowserRuntime: fakeRuntime('cloak'),
@@ -136,7 +193,7 @@ test('FastBrowser routes patchright through ManagedPatchrightRuntime with isolat
   assert.ok(seen.some(e => e.runtime === 'cloak' && e.op === 'close'));
 });
 
-test('ManagedPatchrightRuntime runs two concurrent profiles with health and watch', async t => {
+test('ManagedPatchrightRuntime runs two concurrent humanized stealth profiles with health and watch', async t => {
   const chromeExists = await fs.access('/usr/bin/google-chrome').then(() => true, () => false);
   if (!chromeExists) {
     t.skip('/usr/bin/google-chrome not installed');
@@ -150,19 +207,54 @@ test('ManagedPatchrightRuntime runs two concurrent profiles with health and watc
   });
 
   const [r1, r2] = await Promise.all([
-    runtime.ensure({ browser: 'patchright', managed: true, profileName: 'one', profile: { headless: true, channel: 'chrome' } }),
-    runtime.ensure({ browser: 'patchright', managed: true, profileName: 'two', profile: { headless: true, channel: 'chrome' } })
+    runtime.ensure({
+      browser: 'patchright',
+      managed: true,
+      profileName: 'one',
+      profile: { headless: true, humanize: true, humanPreset: 'default', channel: 'chrome' }
+    }),
+    runtime.ensure({
+      browser: 'patchright',
+      managed: true,
+      profileName: 'two',
+      profile: { headless: true, humanize: true, humanPreset: 'default', channel: 'chrome' }
+    })
   ]);
   assert.notEqual(r1.port, r2.port);
   const [t1] = await runtime.listTargets('one');
   const [t2] = await runtime.listTargets('two');
   assert.ok(t1?.targetId && t2?.targetId);
 
-  await t1.page.setContent('<div id="status" data-state="init">loading</div>');
+  await t1.page.setContent(`
+    <div id="status" data-state="init">loading</div>
+    <button id="btn" style="margin:80px;padding:12px 24px;">Go</button>
+    <input id="inp" style="display:block;margin:20px;width:200px;" />
+    <div id="telemetry"></div>
+    <script>
+      let moves = 0, clicked = false;
+      const sync = () => {
+        document.getElementById('telemetry').textContent = JSON.stringify({
+          moves, clicked, val: document.getElementById('inp').value, webdriver: navigator.webdriver
+        });
+      };
+      document.addEventListener('mousemove', () => { moves++; sync(); });
+      document.getElementById('btn').addEventListener('click', () => { clicked = true; sync(); });
+      document.getElementById('inp').addEventListener('input', sync);
+      sync();
+    </script>
+  `);
   const health = await readPage(t1.page);
   assert.equal(health.ready, true);
   assert.equal(health.authGate, null);
-  assert.equal(await t1.page.evaluate(() => navigator.webdriver), false);
+
+  // Verify humanized Bezier cursor trajectory + realistic typing on Patchright
+  await t1.page.locator('#btn').click();
+  await t1.page.locator('#inp').fill('ok');
+  const telemetry = JSON.parse(await t1.page.locator('#telemetry').textContent());
+  assert.equal(telemetry.clicked, true);
+  assert.equal(telemetry.val, 'ok');
+  assert.equal(telemetry.webdriver, false);
+  assert.ok(telemetry.moves > 5, `expected humanized Bezier mouse moves (>5), got ${telemetry.moves}`);
 
   const watching = readPage(t1.page, {
     selector: '#status[data-state="done"]',

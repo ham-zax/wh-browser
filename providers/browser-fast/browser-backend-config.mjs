@@ -205,18 +205,33 @@ function resolvePatchright(config, requestedProfile) {
 
   rejectUnknownKeys(
     raw,
-    new Set(['headless', 'channel', 'executablePath', 'proxy']),
+    new Set(['headless', 'humanize', 'humanPreset', 'channel', 'executablePath', 'locale', 'timezone', 'extensions', 'proxy', 'stealthArgs']),
     `browser-fast config patchright.profiles.${profileName}`
   );
   const headless = optionalBoolean(raw.headless, `patchright profile ${profileName}.headless`) ?? false;
+  const humanize = optionalBoolean(raw.humanize, `patchright profile ${profileName}.humanize`) ?? true;
+  const humanPreset = optionalString(raw.humanPreset, `patchright profile ${profileName}.humanPreset`) ?? 'default';
+  if (!['default', 'careful'].includes(humanPreset)) {
+    throw configError('BROWSER_FAST_CONFIG_INVALID', `patchright profile ${profileName}.humanPreset must be default or careful`);
+  }
   const channel = optionalString(raw.channel, `patchright profile ${profileName}.channel`);
   const executablePath = optionalString(raw.executablePath, `patchright profile ${profileName}.executablePath`);
+  const locale = optionalString(raw.locale, `patchright profile ${profileName}.locale`);
+  const timezone = optionalString(raw.timezone, `patchright profile ${profileName}.timezone`);
+  const extensions = optionalStringArray(raw.extensions, `patchright profile ${profileName}.extensions`);
   const proxy = optionalProxy(raw.proxy, `patchright profile ${profileName}.proxy`);
+  const stealthArgs = optionalBoolean(raw.stealthArgs, `patchright profile ${profileName}.stealthArgs`);
 
   const profile = {
     headless,
+    humanize,
+    humanPreset,
     ...(executablePath !== undefined ? { executablePath } : { channel: channel ?? 'chrome' }),
-    ...(proxy === undefined ? {} : { proxy })
+    ...(locale === undefined ? {} : { locale }),
+    ...(timezone === undefined ? {} : { timezone }),
+    ...(extensions === undefined ? {} : { extensions }),
+    ...(proxy === undefined ? {} : { proxy }),
+    ...(stealthArgs === undefined ? {} : { stealthArgs })
   };
 
   return {
