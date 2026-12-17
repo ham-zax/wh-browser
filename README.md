@@ -143,6 +143,11 @@ your absolute path. For DevTools or Daily, change the final argument to
 }
 ```
 
+### Agent skill
+
+The bundled [WH Browser skill](skills/wh-browser/SKILL.md) documents tier
+selection, tab ownership, bounded watches, and CLI usage for coding agents.
+
 ### WebHarness
 
 From the WebHarness checkout, run `bin/webharness extension enable wh-browser`
