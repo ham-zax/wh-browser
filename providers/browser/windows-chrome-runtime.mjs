@@ -7,10 +7,14 @@ import { fileURLToPath } from 'node:url';
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const WINDOWS_CHROME_HELPER_SOURCE = path.join(DIR, 'windows-chrome.cjs');
 const WINDOWS_CLOAKBROWSER_HELPER_SOURCE = path.join(DIR, 'windows-cloakbrowser.cjs');
+const WINDOWS_PATCHRIGHT_HELPER_SOURCE = path.join(DIR, 'windows-patchright.cjs');
+const WINDOWS_HANDOFF_HELPER_SOURCE = path.join(DIR, 'windows-handoff.cjs');
+const WINDOWS_PAGE_WATCH_HELPER_SOURCE = path.resolve(DIR, '..', 'browser-fast', 'windows-page-watch.cjs');
 const WINDOWS_CMD = '/mnt/c/Windows/System32/cmd.exe';
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const STARTUP_TIMEOUT_MS = 15000;
 const CLOAKBROWSER_STARTUP_TIMEOUT_MS = 90000;
+const PATCHRIGHT_STARTUP_TIMEOUT_MS = 60000;
 const MAX_PROFILE_NAME_LENGTH = 64;
 const PROFILE_NAME = /^[A-Za-z0-9._-]+$/;
 
@@ -112,15 +116,25 @@ export async function resolveWindowsHost({ processRunner = runWindowsHostProcess
       const windowsRuntimeDir = `${windowsLocalAppData}\\mcp-dev-bridge\\chrome-runtime`;
       const cloakRuntimeDir = path.join(localAppData, 'mcp-dev-bridge', 'cloakbrowser-runtime');
       const windowsCloakRuntimeDir = `${windowsLocalAppData}\\mcp-dev-bridge\\cloakbrowser-runtime`;
+      const patchrightRuntimeDir = path.join(localAppData, 'mcp-dev-bridge', 'patchright-runtime');
+      const windowsPatchrightRuntimeDir = `${windowsLocalAppData}\\mcp-dev-bridge\\patchright-runtime`;
       const profileDir = path.join(localAppData, 'mcp-dev-bridge', 'chrome-profile');
       const windowsProfileDir = `${windowsLocalAppData}\\mcp-dev-bridge\\chrome-profile`;
       const helper = path.join(runtimeDir, 'windows-chrome.cjs');
       const windowsHelper = `${windowsRuntimeDir}\\windows-chrome.cjs`;
       const cloakHelper = path.join(cloakRuntimeDir, 'windows-cloakbrowser.cjs');
       const windowsCloakHelper = `${windowsCloakRuntimeDir}\\windows-cloakbrowser.cjs`;
+      const patchrightHelper = path.join(patchrightRuntimeDir, 'windows-patchright.cjs');
+      const windowsPatchrightHelper = `${windowsPatchrightRuntimeDir}\\windows-patchright.cjs`;
+      const handoffHelper = path.join(runtimeDir, 'windows-handoff.cjs');
+      const windowsHandoffHelper = `${windowsRuntimeDir}\\windows-handoff.cjs`;
+      const pageWatchHelper = path.join(runtimeDir, 'windows-page-watch.cjs');
+      const windowsPageWatchHelper = `${windowsRuntimeDir}\\windows-page-watch.cjs`;
 
       await fs.mkdir(runtimeDir, { recursive: true });
       await fs.copyFile(WINDOWS_CHROME_HELPER_SOURCE, helper);
+      await fs.copyFile(WINDOWS_HANDOFF_HELPER_SOURCE, handoffHelper);
+      await fs.copyFile(WINDOWS_PAGE_WATCH_HELPER_SOURCE, pageWatchHelper);
       return {
         windowsLocalAppData,
         localAppData,
@@ -133,7 +147,15 @@ export async function resolveWindowsHost({ processRunner = runWindowsHostProcess
         cloakRuntimeDir,
         windowsCloakRuntimeDir,
         cloakHelper,
-        windowsCloakHelper
+        windowsCloakHelper,
+        patchrightRuntimeDir,
+        windowsPatchrightRuntimeDir,
+        patchrightHelper,
+        windowsPatchrightHelper,
+        handoffHelper,
+        windowsHandoffHelper,
+        pageWatchHelper,
+        windowsPageWatchHelper
       };
     })().catch(error => {
       hostPromise = null;
@@ -152,6 +174,7 @@ async function syncCloakLicenseToWindows(localAppData) {
     return;
   }
   const windowsHome = path.resolve(localAppData, '..', '..');
+  if (windowsHome === path.parse(windowsHome).root) return;
   const targetDir = path.join(windowsHome, '.cloakbrowser');
   const targetKeyFile = path.join(targetDir, 'license.key');
   try {
@@ -162,11 +185,19 @@ async function syncCloakLicenseToWindows(localAppData) {
   await fs.writeFile(targetKeyFile, keyText, { encoding: 'utf8', mode: 0o600 });
 }
 
-export async function ensureWindowsChrome({ processRunner = runWindowsHostProcess, profile, backend = 'chrome', cloakOptions } = {}) {
+export async function ensureWindowsChrome({
+  processRunner = runWindowsHostProcess,
+  profile,
+  backend = 'chrome',
+  cloakOptions,
+  patchrightOptions,
+  swap = false
+} = {}) {
   const profileName = optionalProfileName(profile);
   const host = await resolveWindowsHost({ processRunner });
   if (backend === 'cloakbrowser') {
     const cloakName = profileName ?? 'x-main';
+    // Shared Windows profile root so the same profile name swaps cleanly between CloakBrowser and Patchright.
     const profileDir = path.join(host.localAppData, 'mcp-dev-bridge', 'cloakbrowser', 'profiles', cloakName);
     const windowsProfileDir = `${host.windowsLocalAppData}\\mcp-dev-bridge\\cloakbrowser\\profiles\\${cloakName}`;
     await fs.mkdir(host.cloakRuntimeDir, { recursive: true });
@@ -177,7 +208,7 @@ export async function ensureWindowsChrome({ processRunner = runWindowsHostProces
       host.windowsCloakRuntimeDir,
       windowsProfileDir,
       String(CLOAKBROWSER_STARTUP_TIMEOUT_MS),
-      JSON.stringify(cloakOptions ?? {})
+      JSON.stringify({ ...(cloakOptions ?? {}), ...(swap ? { swap: true } : {}) })
     ], { cwd: '/mnt/c' });
 
     let endpoint;
@@ -190,6 +221,33 @@ export async function ensureWindowsChrome({ processRunner = runWindowsHostProces
       throw runtimeError('WINDOWS_CLOAKBROWSER_START_FAILED', result.stderr || 'Windows CloakBrowser helper did not return a DevTools endpoint');
     }
     return { ...host, profileDir, windowsProfileDir, profileName: cloakName, backend: 'cloakbrowser', ...endpoint };
+  }
+
+  if (backend === 'patchright') {
+    const sharedName = profileName ?? 'default';
+    // Shared Windows profile root with CloakBrowser so the same profile swaps seamlessly between both.
+    const profileDir = path.join(host.localAppData, 'mcp-dev-bridge', 'cloakbrowser', 'profiles', sharedName);
+    const windowsProfileDir = `${host.windowsLocalAppData}\\mcp-dev-bridge\\cloakbrowser\\profiles\\${sharedName}`;
+    await fs.mkdir(host.patchrightRuntimeDir, { recursive: true });
+    await fs.copyFile(WINDOWS_PATCHRIGHT_HELPER_SOURCE, host.patchrightHelper);
+    const result = await processRunner(host.nodeExecutable, [
+      host.windowsPatchrightHelper,
+      host.windowsPatchrightRuntimeDir,
+      windowsProfileDir,
+      String(PATCHRIGHT_STARTUP_TIMEOUT_MS),
+      JSON.stringify({ ...(patchrightOptions ?? {}), ...(swap ? { swap: true } : {}) })
+    ], { cwd: '/mnt/c' });
+
+    let endpoint;
+    try {
+      endpoint = JSON.parse(result.stdout || '{}');
+    } catch (error) {
+      throw runtimeError('WINDOWS_PATCHRIGHT_INVALID_OUTPUT', result.stderr || 'Windows Patchright helper returned invalid JSON', error);
+    }
+    if (typeof endpoint.browserUrl !== 'string' || typeof endpoint.wsEndpoint !== 'string') {
+      throw runtimeError('WINDOWS_PATCHRIGHT_START_FAILED', result.stderr || 'Windows Patchright helper did not return a DevTools endpoint');
+    }
+    return { ...host, profileDir, windowsProfileDir, profileName: sharedName, backend: 'patchright', ...endpoint };
   }
 
   const profileDir = profileName === undefined
@@ -215,6 +273,88 @@ export async function ensureWindowsChrome({ processRunner = runWindowsHostProces
     throw runtimeError('WINDOWS_MCP_CHROME_START_FAILED', result.stderr || 'Windows MCP Chrome helper did not return a DevTools endpoint');
   }
   return { ...host, profileDir, windowsProfileDir, profileName: profileName ?? null, backend: 'chrome', ...endpoint };
+}
+
+export async function readWindowsProfileEndpoint({
+  processRunner = runWindowsHostProcess,
+  profile,
+  backend
+} = {}) {
+  const profileName = optionalProfileName(profile);
+  const host = await resolveWindowsHost({ processRunner });
+  let profileDir;
+  let effectiveName = profileName ?? null;
+  if (backend === 'chrome') {
+    profileDir = profileName === undefined
+      ? host.profileDir
+      : path.join(host.localAppData, 'mcp-dev-bridge', 'chrome-profiles', profileName);
+  } else {
+    effectiveName = profileName ?? (backend === 'cloakbrowser' ? 'x-main' : 'default');
+    profileDir = path.join(host.localAppData, 'mcp-dev-bridge', 'cloakbrowser', 'profiles', effectiveName);
+  }
+
+  let portText;
+  try {
+    portText = await fs.readFile(path.join(profileDir, 'DevToolsActivePort'), 'utf8');
+  } catch {
+    return null;
+  }
+  const [rawPort, wsPath] = portText.trim().split(/\r?\n/);
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof wsPath !== 'string' || !wsPath.startsWith('/devtools/browser/')) {
+    return null;
+  }
+
+  let marker = null;
+  try {
+    marker = JSON.parse(await fs.readFile(path.join(profileDir, '.wh-browser-session.json'), 'utf8'));
+  } catch {}
+  const owner = marker?.port === port ? marker.backend : null;
+  if (backend && backend !== 'chrome' && owner && owner !== backend) {
+    return null;
+  }
+
+  const browserUrl = `http://127.0.0.1:${port}`;
+  const wsEndpoint = `ws://127.0.0.1:${port}${wsPath}`;
+
+  // Verify the Windows loopback endpoint is actually alive from Windows node.exe without launching anything.
+  const probe = await processRunner(host.nodeExecutable, [
+    '-e',
+    'fetch(process.argv[1] + "/json/version", { signal: AbortSignal.timeout(750) }).then(async r => process.exit(r.ok && (await r.json()).webSocketDebuggerUrl === process.argv[2] ? 0 : 1)).catch(() => process.exit(1))',
+    browserUrl, wsEndpoint
+  ], { cwd: '/mnt/c', acceptNonZero: true });
+  if (probe.code !== 0) return null;
+
+  return {
+    ...host,
+    profileDir,
+    profileName: effectiveName,
+    backend: owner || backend || 'chrome',
+    port,
+    browserUrl,
+    wsEndpoint
+  };
+}
+
+export async function closeWindowsProfile({ processRunner = runWindowsHostProcess, profile = 'default', expectedEndpoint } = {}) {
+  const profileName = optionalProfileName(profile);
+  const host = await resolveWindowsHost({ processRunner });
+  const profileDir = path.join(host.localAppData, 'mcp-dev-bridge', 'cloakbrowser', 'profiles', profileName);
+  const windowsProfileDir = `${host.windowsLocalAppData}\\mcp-dev-bridge\\cloakbrowser\\profiles\\${profileName}`;
+  await fs.mkdir(host.patchrightRuntimeDir, { recursive: true });
+  await fs.copyFile(WINDOWS_PATCHRIGHT_HELPER_SOURCE, host.patchrightHelper);
+  const result = await processRunner(host.nodeExecutable, [
+    host.windowsPatchrightHelper,
+    host.windowsPatchrightRuntimeDir,
+    windowsProfileDir,
+    String(STARTUP_TIMEOUT_MS),
+    JSON.stringify({ closeOnly: true, expectedEndpoint })
+  ], { cwd: '/mnt/c' });
+  try {
+    return { ...JSON.parse(result.stdout || '{}'), profileDir, windowsProfileDir, profileName };
+  } catch (error) {
+    throw runtimeError('WINDOWS_PROFILE_CLOSE_INVALID_OUTPUT', result.stderr || 'Windows profile close helper returned invalid JSON', error);
+  }
 }
 
 export const WINDOWS_MCP_CHROME_PROFILE_SUFFIX = 'mcp-dev-bridge\\chrome-profile';

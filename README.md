@@ -108,24 +108,36 @@ A document change interrupts a DOM wait. Check the new page before rearming.
 wh-browser profile list
 wh-browser profile add work
 wh-browser open --backend patchright work https://example.com
-wh-browser open work https://example.com
-wh-browser fast observe '{"scope":"tabs","browser_target":"linux","browser_backend":"patchright","browser_profile":"work"}'
+wh-browser open --windows --backend patchright dot https://example.com
+wh-browser swap --linux work cloakbrowser https://example.com
+wh-browser swap --windows dot cloakbrowser https://example.com
+wh-browser handoff dot windows --backend patchright --url https://example.com
+wh-browser fast observe '{"scope":"tabs","browser_target":"windows","browser_backend":"patchright","browser_profile":"dot"}'
 ```
 
 Choose an unused name when adding a profile. Linux `patchright` (default)
 and `chrome` auto-create named persistent profiles on demand with no concurrent
 session cap; Patchright applies stealth launch flags and behavioral
 humanization (`humanize: true`, `humanPreset: "default" | "careful"`) by
-default. Keep the same target, backend and profile across clients. From WSL,
-select `browser_target:"windows"` with a configured Windows backend (`chrome` or
-`cloakbrowser`). The [sample config](config/browser-fast.example.json) shows the
-managed Linux defaults.
+default. On both Linux and Windows, `patchright` and `cloakbrowser` share the
+same named profile directory (`$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles/<name>`
+on Linux; `%LOCALAPPDATA%\mcp-dev-bridge\cloakbrowser\profiles\<name>` on
+Windows), so one profile can swap cleanly between both with
+`wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser>`
+without losing cookies or storage (launching a second backend on an already-open
+profile without `--swap` fails closed). To continue a logged-in session across
+OSes (Linux ↔ Windows, where Chromium uses incompatible OS cookie encryption),
+use `wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser]`,
+which transfers decrypted cookies, open-tab `localStorage`, URLs, and seed over
+CDP so the destination OS re-encrypts them natively. Keep the same target,
+backend and profile across clients. The [sample config](config/browser-fast.example.json)
+shows the managed Linux defaults.
 
 | Location | Purpose |
 | --- | --- |
 | `~/.config/mcp-dev-bridge/browser-fast.json` | Targets, profiles and defaults |
-| `$XDG_STATE_HOME/mcp-dev-bridge/patchright/profiles` | Persistent managed Patchright profiles (default state root `~/.local/state`) |
-| `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles` | Persistent managed CloakBrowser state (default state root `~/.local/state`) |
+| `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles` | Shared persistent Linux profiles for Patchright and CloakBrowser (default state root `~/.local/state`) |
+| `%LOCALAPPDATA%\mcp-dev-bridge\cloakbrowser\profiles` | Shared persistent Windows profiles for Patchright and CloakBrowser |
 | `$XDG_RUNTIME_DIR/wh-browser/fast.sock` | Per-user Fast daemon shared by CLI and MCP clients |
 
 Keep browser state and credentials private. Use the same OS user and runtime

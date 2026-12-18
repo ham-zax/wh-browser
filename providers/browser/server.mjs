@@ -15,6 +15,7 @@ import {
 } from '../browser-fast/browser-backend-config.mjs';
 import { DEFAULT_CLOAKBROWSER_STATE_ROOT, readCloakBrowserEndpoint } from '../browser-fast/cloakbrowser-runtime.mjs';
 import { DEFAULT_PATCHRIGHT_STATE_ROOT, readPatchrightEndpoint } from '../browser-fast/patchright-runtime.mjs';
+import { readSessionMarker } from '../browser-fast/profile-session.mjs';
 import { ensureWindowsChrome } from './windows-chrome-runtime.mjs';
 
 export const CHROME_DEVTOOLS_MCP_VERSION = '1.14.0';
@@ -186,6 +187,13 @@ async function resolveCloakBrowserEndpoint(profileName) {
       `managed CloakBrowser profile ${profileName} is not active; start it once through browser-fast with browser_target "linux", browser_backend "cloakbrowser" and browser_profile "${profileName}", then retry browser-devtools with the same selectors`
     );
   }
+  const marker = await readSessionMarker(userDataDir);
+  if (marker?.port === endpoint.port && marker.backend && marker.backend !== 'cloakbrowser') {
+    throw browserError(
+      'LINUX_PROFILE_BACKEND_CONFLICT',
+      `managed Linux profile ${profileName} is currently open in ${marker.backend} (port ${endpoint.port}); use browser_backend "${marker.backend}" or swap first`
+    );
+  }
   return endpoint;
 }
 
@@ -200,6 +208,13 @@ async function resolvePatchrightEndpoint(profileName) {
     throw browserError(
       'LINUX_BROWSER_NOT_RUNNING',
       `managed Patchright profile ${profileName} is not active; start it once through browser-fast with browser_target "linux", browser_backend "patchright" and browser_profile "${profileName}", then retry browser-devtools with the same selectors`
+    );
+  }
+  const marker = await readSessionMarker(userDataDir);
+  if (marker?.port === endpoint.port && marker.backend && marker.backend !== 'patchright') {
+    throw browserError(
+      'LINUX_PROFILE_BACKEND_CONFLICT',
+      `managed Linux profile ${profileName} is currently open in ${marker.backend} (port ${endpoint.port}); use browser_backend "${marker.backend}" or swap first`
     );
   }
   return endpoint;
@@ -495,10 +510,7 @@ export class BrowserRouter {
 
   async windowsRoute(browserBackend, browserProfile) {
     const profile = browserProfileName(browserProfile);
-    if (browserBackend === 'patchright') {
-      throw browserError('UNSUPPORTED_BROWSER_BACKEND', 'patchright backend is supported on linux target only; use chrome or cloakbrowser on windows');
-    }
-    if (browserBackend !== undefined && !['chrome', 'cloakbrowser'].includes(browserBackend)) {
+    if (browserBackend !== undefined && !['chrome', 'patchright', 'cloakbrowser'].includes(browserBackend)) {
       throw browserError('INVALID_ARGUMENT', 'browser_backend must be chrome, patchright, or cloakbrowser');
     }
     if (browserBackend === undefined && profile === undefined) {

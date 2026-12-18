@@ -30,7 +30,9 @@ wh-browser <fast|devtools|daily> schema <tool>        # Daily shows command help
 wh-browser <fast|devtools|daily> <tool> '<json>'      # call; use '-' to read JSON from stdin
 wh-browser profile list|add|remove ...          # manage CloakBrowser profiles & inspect Patchright profiles
 wh-browser proxy set <profile> <url|off>        # set or clear a profile proxy
-wh-browser open [--backend chrome|patchright|cloakbrowser] [profile] [url]  # open visible browser for manual login
+wh-browser open [--windows] [--backend chrome|patchright|cloakbrowser] [--swap] [profile] [url]  # open visible browser for manual login
+wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]  # cleanly swap a shared profile between Patchright and CloakBrowser
+wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--url URL] [--close-source] [--swap]  # carry logins/storage/tabs across OSes via CDP
 ```
 Output is the tool's text (usually JSON) — pipe through `jq` to keep context small.
 Exit code 1 on tool error.
@@ -70,15 +72,71 @@ you create.
 ## Fast and DevTools targets
 | Target | Args | Notes |
 |---|---|---|
-| **Linux Patchright (V2, WSLg)** | `"browser_target":"linux","browser_backend":"patchright","browser_profile":"default"` | Default on this WSL workstation (`MCP_BROWSER_DEFAULT_TARGET=linux` in `owner/gui.env`). Stealth Patchright driving real Chrome (`channel: "chrome"`, hardware GPU, `--disable-blink-features=AutomationControlled`, `viewport: null`) with **behavioral humanization enabled by default** (`humanize: true`, curved Bezier mouse trajectories, realistic typing cadence, notched scrolling, `humanPreset: "default"\|"careful"`), auto-creating named persistent profiles under `$XDG_STATE_HOME/mcp-dev-bridge/patchright/profiles` with **no concurrent session limit** and full `watch`/`health`/`devtools` support. |
-| **Linux CloakBrowser (V2, WSLg)** | `"browser_target":"linux","browser_backend":"cloakbrowser","browser_profile":"x-main"` | Stealth Chromium with persistent profiles (`x-main`, `sl-us`, `dot`), humanized input, and optional per-profile `proxy`/`geoip`. Free license allows 1 concurrent profile; pass `browser_profile` explicitly. `devtools` attaches after `fast` starts the profile. |
+| **Linux Patchright (V2, WSLg)** | `"browser_target":"linux","browser_backend":"patchright","browser_profile":"default"` | Default on this WSL workstation (`MCP_BROWSER_DEFAULT_TARGET=linux` in `owner/gui.env`). Stealth Patchright driving real Chrome (`channel: "chrome"`, hardware GPU, `--disable-blink-features=AutomationControlled`, `viewport: null`) with **behavioral humanization enabled by default** (`humanize: true`, curved Bezier mouse trajectories, realistic typing cadence, notched scrolling, `humanPreset: "default"\|"careful"`), sharing `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles/<name>` with Linux CloakBrowser (unlimited concurrent Patchright profiles; full `watch`/`health`/`devtools` support). |
+| **Linux CloakBrowser (V2, WSLg)** | `"browser_target":"linux","browser_backend":"cloakbrowser","browser_profile":"x-main"` | Stealth Chromium sharing `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles/<name>` with Linux Patchright, with humanized input and optional per-profile `proxy`/`geoip`. Free license allows 1 concurrent profile; pass `browser_profile` explicitly. `devtools` attaches after `fast` starts the profile. |
 | **Linux Chrome (WSLg)** | `"browser_target":"linux","browser_backend":"chrome","browser_profile":"work"` | Stock Google Chrome with auto-created persistent profiles under `$XDG_STATE_HOME/mcp-dev-bridge/chrome-profiles` and no concurrent session limit. |
 | **Linux External CDP (V1, headless server)** | `"browser_target":"linux","browser_backend":"cloakbrowser"` (omit `browser_profile`) | Used when `browser-fast.json` has `version: 1` (`cdpPort: 9222`, e.g. headless ARM server). Never pass `browser_profile` on V1. |
-| **Windows Chrome / CloakBrowser** | `"browser_target":"windows"` (optional `"browser_backend":"cloakbrowser"`) | Dedicated MCP Chrome or native `win32-x64` CloakBrowser on Windows; reaches Windows-side localhost/GPU directly. |
+| **Windows Patchright / CloakBrowser / Chrome** | `"browser_target":"windows","browser_backend":"patchright"\|"cloakbrowser"\|"chrome","browser_profile":"<name>"` | Native Windows Chrome (via Patchright or dedicated Chrome) or `win32-x64` CloakBrowser reaching Windows localhost/GPU directly, with native Windows `scope:"tabs"`, `health`, and `watch`. Windows `patchright` and `cloakbrowser` share `%LOCALAPPDATA%\mcp-dev-bridge\cloakbrowser\profiles\<name>` so the same profile swaps cleanly between both via `wh-browser swap --windows <profile> <patchright\|cloakbrowser>` (fails closed without `--swap` if already open in the other backend). |
 
 Keep the same target, backend and profile on every call. Daily selects a
 paired browser through Browse. For login, MFA or human verification, pause
 and let the user complete the prompt in the visible browser.
+
+### Swap a profile between Patchright and CloakBrowser (Linux or Windows)
+
+Use the **same explicit profile name** in both browsers on the same OS.
+Patchright defaults to `default` and CloakBrowser to `x-main`; stock Chrome
+uses separate storage. Persistent cookies survive round-trip swaps on the same
+OS (note: on Linux, keep `/usr/bin/google-chrome` on the same major version as
+CloakBrowser for best compatibility). Session cookies and site-specific logins
+may still expire or require verification.
+
+**Swapping closes the current browser and all its tabs for that profile.**
+Check for other users or agents and unsaved work first. If the profile is in
+use and interruption is unclear, ask before switching. Treat
+`LINUX_PROFILE_BACKEND_CONFLICT` or `WINDOWS_PROFILE_BACKEND_CONFLICT` as a
+reason to check ownership, never as permission to force a swap.
+
+```bash
+# Swap on Windows
+wh-browser open --windows --backend patchright work https://example.com
+wh-browser swap --windows work cloakbrowser https://example.com
+wh-browser swap --windows work patchright https://example.com
+
+# Swap on Linux
+wh-browser open --backend patchright work https://example.com
+wh-browser swap --linux work cloakbrowser https://example.com
+wh-browser swap --linux work patchright https://example.com
+```
+
+After each switch, use the new backend with the same target and profile. Get
+fresh tab IDs and page references before acting:
+
+```bash
+wh-browser fast observe '{"browser_target":"windows","browser_backend":"patchright","browser_profile":"work","scope":"tabs"}'
+```
+
+### Handoff a logged-in session across OSes (Linux ↔ Windows)
+
+Linux and Windows use incompatible Chromium cookie encryption (`os_crypt` vs.
+Windows DPAPI), so raw profile folders cannot be shared across OSes. Instead,
+use `wh-browser handoff` to transfer decrypted cookies, open-tab `localStorage`,
+URLs, and `.cloakbrowser-seed` over CDP so the destination OS re-encrypts them
+natively:
+
+```bash
+# Continue a Linux profile in Windows (works even if the Linux profile is stopped)
+wh-browser handoff dot windows --backend patchright --url https://chatgpt.com/
+
+# Continue a Windows profile back in Linux
+wh-browser handoff dot linux --backend patchright --url https://chatgpt.com/
+```
+
+Add `--close-source` to close the source window after export (done automatically
+when handing off `cloakbrowser → cloakbrowser` to release the 1-session seat),
+and `--swap` if the destination OS profile is currently open in the other
+backend. After handoff, obtain fresh tab IDs on the destination target before
+acting.
 
 ## fast
 

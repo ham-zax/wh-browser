@@ -259,7 +259,10 @@ function resolveManagedCloakBrowser(config, requestedProfile) {
   if (!isRecord(config.cloakbrowser.profiles)) throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config cloakbrowser.profiles must be an object');
 
   const raw = config.cloakbrowser.profiles[profileName];
-  if (!isRecord(raw)) {
+  if (raw !== undefined && !isRecord(raw)) {
+    throw configError('BROWSER_FAST_CONFIG_INVALID', `cloakbrowser profile ${profileName} must be an object`);
+  }
+  if (raw === undefined) {
     const defined = Object.keys(config.cloakbrowser.profiles).filter(key => isRecord(config.cloakbrowser.profiles[key]));
     const definedHint = defined.length > 0 ? `Defined profiles: ${defined.join(', ')}. ` : '';
     throw configError(
@@ -309,6 +312,18 @@ function resolveManagedCloakBrowser(config, requestedProfile) {
     profile,
     session: `mcp-browser-fast-linux-cloakbrowser-${profileName}`
   };
+}
+
+export async function resolveWindowsProfileOptions(browser, profile, resolve = resolveLinuxBrowserBackend) {
+  try {
+    const resolved = await resolve({ browser, profile });
+    return resolved?.profile ?? {};
+  } catch (error) {
+    const missingProfile = error?.code === 'BROWSER_FAST_CONFIG_INVALID'
+      && /cloakbrowser profile is not defined:/.test(error.message);
+    if (browser === 'cloakbrowser' && ((error?.code === 'BROWSER_FAST_CONFIG_UNAVAILABLE' && !error.cause) || missingProfile)) return {};
+    throw error;
+  }
 }
 
 export async function resolveLinuxBrowserBackend({

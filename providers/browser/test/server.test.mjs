@@ -168,10 +168,6 @@ test('browser router supports explicit Linux Chrome profiles and rejects ambiguo
     router.call({ tool: 'list_pages', arguments: { browser_backend: 'firefox' } }),
     /browser_backend must be chrome, patchright, or cloakbrowser/
   );
-  await assert.rejects(
-    router.call({ tool: 'list_pages', arguments: { browser_target: 'windows', browser_backend: 'patchright' } }),
-    /patchright backend is supported on linux target only/
-  );
 
   const prCalls = [];
   const prRouter = new BrowserRouter({
@@ -199,13 +195,17 @@ test('browser router supports explicit Linux Chrome profiles and rejects ambiguo
     defaultTarget: 'windows',
     windowsChromeEnsure: async opts => {
       winCalls.push({ ensure: opts });
-      return { browserUrl: 'http://127.0.0.1:49999' };
+      return { browserUrl: opts.backend === 'patchright' ? 'http://127.0.0.1:49998' : 'http://127.0.0.1:49999' };
     }
   });
   await winRouter.call({ tool: 'list_pages', arguments: { browser_backend: 'cloakbrowser', browser_profile: 'x-main' } });
   assert.deepEqual(winCalls[0], { ensure: { backend: 'cloakbrowser', profile: 'x-main' } });
   assert.equal(winCalls[1].target, 'windows');
   assert.match(winCalls[1].config.args.join(' '), /http:\/\/127\.0\.0\.1:49999/);
+  await winRouter.call({ tool: 'list_pages', arguments: { browser_backend: 'patchright', browser_profile: 'x-main' } });
+  assert.deepEqual(winCalls[2], { ensure: { backend: 'patchright', profile: 'x-main' } });
+  assert.equal(winCalls[3].target, 'windows');
+  assert.match(winCalls[3].config.args.join(' '), /http:\/\/127\.0\.0\.1:49998/);
   await winRouter.shutdown();
   await router.shutdown();
 });

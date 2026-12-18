@@ -1,11 +1,18 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { launchPersistentContext } from 'cloakbrowser';
+import {
+  acquireLinuxProfileLock,
+  adoptLegacyProfile,
+  DEFAULT_CLOAKBROWSER_STATE_ROOT,
+  closeLinuxProfileByEndpoint,
+  readSessionMarker,
+  removeSessionMarker,
+  writeSessionMarker
+} from './profile-session.mjs';
 
 const STARTUP_TIMEOUT_MS = 30000;
-const STATE_BASE = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
-export const DEFAULT_CLOAKBROWSER_STATE_ROOT = path.join(STATE_BASE, 'mcp-dev-bridge', 'cloakbrowser');
+export { DEFAULT_CLOAKBROWSER_STATE_ROOT };
 
 function runtimeError(code, message, cause) {
   const error = new Error(`${code}: ${message}`, cause ? { cause } : undefined);
@@ -32,7 +39,7 @@ export async function readCloakBrowserEndpoint(userDataDir, { allowMissing = fal
     const response = await fetch(`${browserUrl}/json/version`, { signal: AbortSignal.timeout(1000) });
     if (!response.ok) return null;
     const version = await response.json();
-    if (typeof version.webSocketDebuggerUrl !== 'string') return null;
+    if (!wsPath.startsWith('/devtools/browser/') || version.webSocketDebuggerUrl !== `ws://127.0.0.1:${port}${wsPath}`) return null;
     return { port, cdp: String(port), browserUrl, wsEndpoint: version.webSocketDebuggerUrl };
   } catch {
     return null;
@@ -105,19 +112,32 @@ export class ManagedCloakBrowserRuntime {
       if (path.dirname(userDataDir) !== profilesRoot) {
         throw runtimeError('CLOAKBROWSER_PROFILE_INVALID', `managed CloakBrowser profile must resolve beneath ${profilesRoot}`);
       }
+      await adoptLegacyProfile(this.stateRoot, profileName, readCloakBrowserEndpoint);
       await fs.mkdir(userDataDir, { recursive: true });
 
-      const live = await readCloakBrowserEndpoint(userDataDir, { allowMissing: true });
-      if (live) {
-        throw runtimeError(
-          'CLOAKBROWSER_PROFILE_IN_USE',
-          `managed CloakBrowser profile ${profileName} already has a live DevTools endpoint at ${live.browserUrl}`
-        );
-      }
-      await fs.rm(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
-
+      const releaseLock = await acquireLinuxProfileLock(userDataDir, 'cloakbrowser', STARTUP_TIMEOUT_MS);
       let context;
+      let ownsMarker = false;
       try {
+        const live = await readCloakBrowserEndpoint(userDataDir, { allowMissing: true });
+        if (live) {
+          const marker = await readSessionMarker(userDataDir);
+          const owner = marker?.port === live.port ? marker.backend : null;
+          if (owner && owner !== 'cloakbrowser') {
+            throw runtimeError(
+              'LINUX_PROFILE_BACKEND_CONFLICT',
+              `Linux profile ${profileName} is currently open in ${owner} (port ${live.port}); close it or run \`wh-browser swap --linux ${profileName} cloakbrowser\``
+            );
+          }
+          throw runtimeError(
+            'CLOAKBROWSER_PROFILE_IN_USE',
+            `managed CloakBrowser profile ${profileName} already has a live DevTools endpoint at ${live.browserUrl}`
+          );
+        }
+        await fs.rm(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
+        ownsMarker = true;
+        await removeSessionMarker(userDataDir);
+
         // The seed is omitted by default: CloakBrowser then keeps one per profile
         // in <userDataDir>/.cloakbrowser-seed, so the identity survives restarts.
         const { fingerprint, platform, extensions, ...options } = backend.profile;
@@ -143,6 +163,13 @@ export class ManagedCloakBrowserRuntime {
           await context.close().catch(() => {});
           throw runtimeError('CLOAKBROWSER_RUNTIME_CLOSED', 'managed CloakBrowser runtime is shut down');
         }
+        await writeSessionMarker(userDataDir, {
+          backend: 'cloakbrowser',
+          port: endpoint.port,
+          wsEndpoint: endpoint.wsEndpoint,
+          pid: process.pid,
+          startedAt: new Date().toISOString()
+        });
         const runtime = {
           key,
           profileName,
@@ -152,14 +179,20 @@ export class ManagedCloakBrowserRuntime {
         };
         this.runtimes.set(profileName, runtime);
         context.on('close', () => {
-          if (this.runtimes.get(profileName) === runtime) this.runtimes.delete(profileName);
+          if (this.runtimes.get(profileName) === runtime) {
+            this.runtimes.delete(profileName);
+            void removeSessionMarker(userDataDir);
+          }
         });
         return runtime;
       } catch (error) {
         try { await context?.close(); } catch {}
+        if (ownsMarker) await removeSessionMarker(userDataDir);
         throw error?.code
           ? error
           : runtimeError('CLOAKBROWSER_START_FAILED', `could not start managed CloakBrowser profile ${profileName}`, error);
+      } finally {
+        await releaseLock();
       }
     })();
 
@@ -216,6 +249,7 @@ export class ManagedCloakBrowserRuntime {
     this.runtimes.delete(profileName);
     if (!runtime?.context) return;
     try { await runtime.context.close(); } catch {}
+    if (runtime.userDataDir) await removeSessionMarker(runtime.userDataDir);
   }
 
   async close() {
@@ -224,4 +258,21 @@ export class ManagedCloakBrowserRuntime {
     const profileNames = [...this.runtimes.keys()];
     await Promise.all(profileNames.map(profileName => this.closeProfile(profileName)));
   }
+}
+
+export async function closeLinuxProfile(profileName, { stateRoot = DEFAULT_CLOAKBROWSER_STATE_ROOT } = {}) {
+  const profilesRoot = path.resolve(stateRoot, 'profiles');
+  const userDataDir = path.resolve(profilesRoot, profileName);
+  if (path.dirname(userDataDir) !== profilesRoot) {
+    throw runtimeError('CLOAKBROWSER_PROFILE_INVALID', `managed profile must resolve beneath ${profilesRoot}`);
+  }
+  const live = await readCloakBrowserEndpoint(userDataDir, { allowMissing: true });
+  if (!live) {
+    await removeSessionMarker(userDataDir);
+    return { profileDir: userDataDir, closed: false, previousBackend: null };
+  }
+  const marker = await readSessionMarker(userDataDir);
+  const previousBackend = marker?.port === live.port ? marker.backend : 'unknown';
+  await closeLinuxProfileByEndpoint(userDataDir, live);
+  return { profileDir: userDataDir, closed: true, previousBackend };
 }

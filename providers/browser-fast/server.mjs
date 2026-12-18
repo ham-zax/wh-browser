@@ -10,12 +10,13 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import daemonIdentity from '../../lib/daemon-identity.cjs';
 import { createStdioErrorReporter } from '../../lib/stdio-diagnostics.mjs';
-import { ensureWindowsChrome } from '../browser/windows-chrome-runtime.mjs';
+import { ensureWindowsChrome, readWindowsProfileEndpoint } from '../browser/windows-chrome-runtime.mjs';
 import {
   OWNER_BROWSER_FAST_ENV_KEYS,
   defaultBrowserTarget,
   loadOwnerBrowserEnv,
-  resolveLinuxBrowserBackend
+  resolveLinuxBrowserBackend,
+  resolveWindowsProfileOptions
 } from './browser-backend-config.mjs';
 import { ManagedCloakBrowserRuntime } from './cloakbrowser-runtime.mjs';
 import { ManagedPatchrightRuntime } from './patchright-runtime.mjs';
@@ -103,9 +104,6 @@ function browserSelection(target, backend, profile) {
     throw fastError('INVALID_ARGUMENT', 'browser_backend must be chrome, patchright, or cloakbrowser');
   }
   if (target === 'windows') {
-    if (backend === 'patchright') {
-      throw fastError('UNSUPPORTED_BROWSER_BACKEND', 'patchright backend is supported on linux target only; use chrome or cloakbrowser on windows');
-    }
     return { browserBackend: backend ?? 'chrome', browserProfile };
   }
   if (browserProfile !== undefined && backend === undefined) {
@@ -422,13 +420,11 @@ export class AgentBrowserRunner {
 
   async windowsRuntime(profile, backend = 'chrome') {
     let chrome;
-    if (backend === 'cloakbrowser') {
-      let cloakOptions = {};
-      try {
-        const resolved = await this.linuxBackendResolve({ browser: 'cloakbrowser', profile });
-        if (resolved?.profile) cloakOptions = resolved.profile;
-      } catch {}
-      chrome = await this.windowsChromeEnsure(profile, { backend: 'cloakbrowser', cloakOptions });
+    if (backend === 'cloakbrowser' || backend === 'patchright') {
+      const options = await resolveWindowsProfileOptions(backend, profile, this.linuxBackendResolve);
+      chrome = await this.windowsChromeEnsure(profile, backend === 'cloakbrowser'
+        ? { backend, cloakOptions: options }
+        : { backend, patchrightOptions: options });
     } else {
       chrome = await this.windowsChromeEnsure(profile);
     }
@@ -469,10 +465,17 @@ export class AgentBrowserRunner {
 
   async windowsBatch(commands, { bail = true, browserBackend = 'chrome', browserProfile } = {}) {
     const runtime = await this.windowsRuntime(browserProfile, browserBackend);
-    this.windowsEndpoints.set(JSON.stringify([browserBackend, browserProfile]), runtime.wsEndpoint);
+    this.windowsEndpoints.set(JSON.stringify([browserBackend, browserProfile]), {
+      wsEndpoint: runtime.wsEndpoint,
+      browserUrl: runtime.browserUrl,
+      nodeExecutable: runtime.nodeExecutable,
+      windowsPageWatchHelper: runtime.windowsPageWatchHelper
+    });
     const sessionBase = browserBackend === 'cloakbrowser'
       ? `${DEFAULT_SESSION_PREFIX}-windows-cloakbrowser`
-      : `${DEFAULT_SESSION_PREFIX}-windows`;
+      : browserBackend === 'patchright'
+        ? `${DEFAULT_SESSION_PREFIX}-windows-patchright`
+        : `${DEFAULT_SESSION_PREFIX}-windows`;
     const args = [
       '--session', browserProfile === undefined
         ? sessionBase
@@ -494,6 +497,95 @@ export class AgentBrowserRunner {
       browserBackend,
       browserProfile: browserProfile ?? null
     };
+  }
+
+  async windowsReadOnlyProbe({ browserBackend, browserProfile }, mode, payload = {}, signal) {
+    const key = JSON.stringify([browserBackend, browserProfile]);
+    const cached = this.windowsEndpoints.get(key);
+    // Plain string endpoints are used by unit tests pointing at local loopback test servers.
+    if (typeof cached === 'string') return null;
+    signal?.throwIfAborted();
+
+    let endpoint = cached && cached.browserUrl && cached.nodeExecutable && cached.windowsPageWatchHelper ? cached : null;
+    if (!endpoint) {
+      if (this.processRunner !== runProcess) return null;
+      endpoint = await readWindowsProfileEndpoint({
+        profile: browserProfile,
+        backend: browserBackend
+      }).catch(() => null);
+    }
+    if (!endpoint) {
+      if (mode === 'inventory') return { tabs: [] };
+      throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'no matching live page in the selected browser');
+    }
+
+    const args = [endpoint.windowsPageWatchHelper, mode, endpoint.browserUrl, JSON.stringify(payload)];
+    return await new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason);
+      const child = spawn(endpoint.nodeExecutable, args, {
+        cwd: '/mnt/c',
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      });
+      activeChildProcesses.add(child);
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const cleanup = () => {
+        activeChildProcesses.delete(child);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve(val);
+      };
+      const onAbort = () => {
+        try { child.stdin.end(); } catch {}
+        try { child.kill('SIGTERM'); } catch {}
+        finish(signal.reason);
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        stdout += chunk;
+        if (stdout.length > MAX_OUTPUT_BYTES) {
+          try { child.kill('SIGTERM'); } catch {}
+          finish(fastError('BROWSER_FAST_OUTPUT_LIMIT', 'Windows page probe output exceeded limit'));
+        }
+      });
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', chunk => { stderr += chunk; });
+      child.once('error', error => finish(fastError('WINDOWS_PAGE_PROBE_FAILED', error.message, error)));
+      child.once('close', () => {
+        if (settled) return;
+        let parsed;
+        try {
+          parsed = JSON.parse(stdout.trim() || '{}');
+        } catch (error) {
+          return finish(fastError('WINDOWS_PAGE_PROBE_INVALID', stderr.trim() || 'Windows page probe returned invalid JSON', error));
+        }
+        if (parsed.ok === true) return finish(null, parsed.result);
+        if (parsed.code === 'ABORT_ERR') {
+          const abortErr = new Error(parsed.message || 'aborted');
+          abortErr.name = 'AbortError';
+          return finish(abortErr);
+        }
+        if (parsed.code === 'BROWSER_FAST_TAB_NOT_FOUND' || parsed.code === 'INVALID_ARGUMENT') {
+          return finish(fastError(parsed.code, parsed.message || 'probe failed'));
+        }
+        if (/ECONNREFUSED|fetch failed|CDP connect timeout/i.test(parsed.message || '')) {
+          this.windowsEndpoints.delete(key);
+          if (mode === 'inventory') return finish(null, { tabs: [] });
+          return finish(fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser'));
+        }
+        return finish(new Error(parsed.message || stderr.trim() || 'Windows page probe failed'));
+      });
+    });
   }
 
   linuxSession(backend, sessionTab) {
@@ -776,7 +868,8 @@ export class AgentBrowserRunner {
     const selected = await this.linuxBackendResolve({ browser: browserBackend, profile: browserProfile });
     const session = this.linuxSession(selected, sessionTab);
     if (selected.managed === true) {
-      const runtime = await this.managedRuntimeFor(selected.browser).ensure(selected);
+      const runtime = await this.withCloakBrowserAllocation(`shared:${selected.profileName}`,
+        () => this.managedRuntimeFor(selected.browser).ensure(selected));
       const backend = { ...selected, session, cdp: runtime.cdp };
       // Serialized with tab allocation so the before/after inventory sees one new page.
       await this.withCloakBrowserAllocation(this.managedKey(selected.browser, selected.profileName),
@@ -863,7 +956,7 @@ export class AgentBrowserRunner {
     const runtime = this.managedRuntimeFor(selected.browser);
     const claimsMap = this.managedClaimsFor(selected.browser);
     const allocKey = this.managedKey(selected.browser, selected.profileName);
-    await runtime.ensure(selected);
+    await this.withCloakBrowserAllocation(`shared:${selected.profileName}`, () => runtime.ensure(selected));
     return await this.withCloakBrowserAllocation(allocKey, async () => {
       const liveTargets = await runtime.listTargets(selected.profileName);
       const liveIds = new Set(liveTargets.map(item => item.targetId));
@@ -913,7 +1006,8 @@ export class AgentBrowserRunner {
   async withPages(target, { browserBackend, browserProfile }, tab, read) {
     let endpoint;
     if (target === 'windows') {
-      endpoint = this.windowsEndpoints.get(JSON.stringify([browserBackend, browserProfile]));
+      const entry = this.windowsEndpoints.get(JSON.stringify([browserBackend, browserProfile]));
+      endpoint = typeof entry === 'string' ? entry : entry?.wsEndpoint;
     } else {
       const selected = await this.linuxBackendResolve({ browser: browserBackend, profile: browserProfile });
       if (selected.managed) {
@@ -1269,13 +1363,19 @@ export class FastBrowser {
   async inventory(target, selection, includeUrls) {
     const supported = typeof this.runner.withPages === 'function';
     let items;
-    if (supported) {
-      items = await this.runner.withPages(target, selection, undefined,
-        pages => Promise.all(pages.map(inventoryItem)));
-    } else {
-      const listed = await this.listTabsUnlocked(target, selection);
-      if (listed.error) throw fastError('BROWSER_FAST_OBSERVE_FAILED', listed.error);
-      items = listed.tabs;
+    if (target === 'windows' && typeof this.runner.windowsReadOnlyProbe === 'function') {
+      const probed = await this.runner.windowsReadOnlyProbe(selection, 'inventory', {});
+      if (probed !== null) items = probed.tabs;
+    }
+    if (items === undefined) {
+      if (supported) {
+        items = await this.runner.withPages(target, selection, undefined,
+          pages => Promise.all(pages.map(inventoryItem)));
+      } else {
+        const listed = await this.listTabsUnlocked(target, selection);
+        if (listed.error) throw fastError('BROWSER_FAST_OBSERVE_FAILED', listed.error);
+        items = listed.tabs;
+      }
     }
     const tabs = items.map(item => ({
       tab_id: item.targetId ?? item.tabId, active: item.active === true,
@@ -1293,6 +1393,23 @@ export class FastBrowser {
   async readOnlyTab(target, selection, tab, options, signal) {
     if (!this.runner.withPages) throw fastError('BROWSER_FAST_UNSUPPORTED', 'this runner does not support page probes');
     signal?.throwIfAborted();
+    if (target === 'windows' && typeof this.runner.windowsReadOnlyProbe === 'function') {
+      try {
+        const mode = options ? 'watch' : 'health';
+        const probed = await this.runner.windowsReadOnlyProbe(
+          selection,
+          mode,
+          options ? { tab, options } : { tab },
+          signal
+        );
+        if (probed !== null) return probed;
+      } catch (error) {
+        if (error.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
+          this.tabBindings.evict(tab);
+        }
+        throw error;
+      }
+    }
     let page;
     try {
       return await this.runner.withPages(target, selection, tab, async pages => {
@@ -1748,9 +1865,9 @@ export function createBrowserFastServer({ browser } = {}) {
       inputSchema: {
         type: 'object',
         properties: {
-          browser_target: { type: 'string', enum: ['windows', 'linux'], description: `Omit for this host's default (currently "${resolvedDefaultTarget}"). Use "linux" for Linux Chrome, Patchright, or CloakBrowser, or "windows" for Windows Chrome/CloakBrowser.` },
-          browser_backend: { type: 'string', enum: ['chrome', 'patchright', 'cloakbrowser'], description: 'Select Chrome, Patchright (stealth Chrome without session limits), or CloakBrowser. Omit for the host default; on Linux, set explicitly whenever browser_profile is set (chrome and patchright auto-create named profiles; cloakbrowser uses pre-defined profiles).' },
-          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows Chrome, Linux Chrome, and Linux Patchright create or reuse an isolated profile by this name; CloakBrowser uses the named profile defined in browser-fast.json.' },
+          browser_target: { type: 'string', enum: ['windows', 'linux'], description: `Omit for this host's default (currently "${resolvedDefaultTarget}"). Use "linux" or "windows" with chrome, patchright, or cloakbrowser.` },
+          browser_backend: { type: 'string', enum: ['chrome', 'patchright', 'cloakbrowser'], description: 'Select Chrome, Patchright (stealth Chrome without session limits), or CloakBrowser. Omit for the host default; on Linux, set explicitly whenever browser_profile is set (chrome and patchright auto-create named profiles; cloakbrowser uses pre-defined profiles). On Windows, patchright and cloakbrowser share the same named profile directory and can swap cleanly.' },
+          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows patchright and cloakbrowser share %LOCALAPPDATA%\\mcp-dev-bridge\\cloakbrowser\\profiles\\<name> so one profile can swap between both.' },
           scope: { type: 'string', enum: ['interactive', 'compact', 'full', 'tabs'], default: 'interactive' },
           include_urls: { type: 'boolean', default: true },
           tab: { type: 'string', minLength: 1, description: 'Optional stable tab ID or CDP target ID to continue/select before observing. For managed Linux CloakBrowser, omit it to allocate an independent workspace; reuse the returned active_tab on later observations for the same task.' }

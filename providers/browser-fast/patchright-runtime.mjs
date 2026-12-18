@@ -1,13 +1,22 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'patchright';
 import { patchContext, resolveConfig } from 'cloakbrowser/human';
-import { readCloakBrowserEndpoint } from './cloakbrowser-runtime.mjs';
+import {
+  DEFAULT_CLOAKBROWSER_STATE_ROOT,
+  readCloakBrowserEndpoint
+} from './cloakbrowser-runtime.mjs';
+import {
+  acquireLinuxProfileLock,
+  adoptLegacyProfile,
+  readSessionMarker,
+  removeSessionMarker,
+  writeSessionMarker
+} from './profile-session.mjs';
 
 const STARTUP_TIMEOUT_MS = 30000;
-const STATE_BASE = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
-export const DEFAULT_PATCHRIGHT_STATE_ROOT = path.join(STATE_BASE, 'mcp-dev-bridge', 'patchright');
+export const DEFAULT_PATCHRIGHT_STATE_ROOT = DEFAULT_CLOAKBROWSER_STATE_ROOT;
+export { LEGACY_PATCHRIGHT_STATE_ROOT } from './profile-session.mjs';
 
 export const PATCHRIGHT_IGNORE_DEFAULT_ARGS = ['--enable-automation', '--enable-unsafe-swiftshader'];
 
@@ -142,19 +151,33 @@ export class ManagedPatchrightRuntime {
       if (path.dirname(userDataDir) !== profilesRoot) {
         throw runtimeError('PATCHRIGHT_PROFILE_INVALID', `managed Patchright profile must resolve beneath ${profilesRoot}`);
       }
+
+      await adoptLegacyProfile(this.stateRoot, profileName, readCloakBrowserEndpoint);
       await fs.mkdir(userDataDir, { recursive: true });
 
-      const live = await readPatchrightEndpoint(userDataDir, { allowMissing: true });
-      if (live) {
-        throw runtimeError(
-          'PATCHRIGHT_PROFILE_IN_USE',
-          `managed Patchright profile ${profileName} already has a live DevTools endpoint at ${live.browserUrl}`
-        );
-      }
-      await fs.rm(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
-
+      const releaseLock = await acquireLinuxProfileLock(userDataDir, 'patchright', STARTUP_TIMEOUT_MS);
       let context;
+      let ownsMarker = false;
       try {
+        const live = await readPatchrightEndpoint(userDataDir, { allowMissing: true });
+        if (live) {
+          const marker = await readSessionMarker(userDataDir);
+          const owner = marker?.port === live.port ? marker.backend : null;
+          if (owner && owner !== 'patchright') {
+            throw runtimeError(
+              'LINUX_PROFILE_BACKEND_CONFLICT',
+              `Linux profile ${profileName} is currently open in ${owner} (port ${live.port}); close it or run \`wh-browser swap --linux ${profileName} patchright\``
+            );
+          }
+          throw runtimeError(
+            'PATCHRIGHT_PROFILE_IN_USE',
+            `managed Patchright profile ${profileName} already has a live DevTools endpoint at ${live.browserUrl}`
+          );
+        }
+        await fs.rm(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
+        ownsMarker = true;
+        await removeSessionMarker(userDataDir);
+
         const profile = backend.profile ?? {};
         const launchOptions = buildPatchrightLaunchOptions(profile);
         context = await this.launch(userDataDir, launchOptions);
@@ -170,6 +193,13 @@ export class ManagedPatchrightRuntime {
           await context.close().catch(() => {});
           throw runtimeError('PATCHRIGHT_RUNTIME_CLOSED', 'managed Patchright runtime is shut down');
         }
+        await writeSessionMarker(userDataDir, {
+          backend: 'patchright',
+          port: endpoint.port,
+          wsEndpoint: endpoint.wsEndpoint,
+          pid: process.pid,
+          startedAt: new Date().toISOString()
+        });
         const runtime = {
           key,
           profileName,
@@ -179,14 +209,20 @@ export class ManagedPatchrightRuntime {
         };
         this.runtimes.set(profileName, runtime);
         context.on('close', () => {
-          if (this.runtimes.get(profileName) === runtime) this.runtimes.delete(profileName);
+          if (this.runtimes.get(profileName) === runtime) {
+            this.runtimes.delete(profileName);
+            void removeSessionMarker(userDataDir);
+          }
         });
         return runtime;
       } catch (error) {
         try { await context?.close(); } catch {}
+        if (ownsMarker) await removeSessionMarker(userDataDir);
         throw error?.code
           ? error
           : runtimeError('PATCHRIGHT_START_FAILED', `could not start managed Patchright profile ${profileName}`, error);
+      } finally {
+        await releaseLock();
       }
     })();
 
@@ -243,6 +279,7 @@ export class ManagedPatchrightRuntime {
     this.runtimes.delete(profileName);
     if (!runtime?.context) return;
     try { await runtime.context.close(); } catch {}
+    if (runtime.userDataDir) await removeSessionMarker(runtime.userDataDir);
   }
 
   async close() {

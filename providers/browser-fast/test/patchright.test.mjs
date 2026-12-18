@@ -11,6 +11,7 @@ import {
 } from '../patchright-runtime.mjs';
 import { readPage } from '../page-watch.mjs';
 import { AgentBrowserRunner, FastBrowser } from '../server.mjs';
+import { ensureWindowsChrome } from '../../browser/windows-chrome-runtime.mjs';
 
 test('resolveLinuxBrowserBackend defaults patchright to stealth + humanized profiles with overrides', async () => {
   const missing = await resolveLinuxBrowserBackend({
@@ -115,7 +116,7 @@ test('buildPatchrightLaunchOptions sets stealth args, hardware GPU flags, locale
   assert.equal(minimal.args.includes('--disable-blink-features=AutomationControlled'), false);
 });
 
-test('FastBrowser routes patchright through ManagedPatchrightRuntime with isolated claims and rejects windows patchright', async () => {
+test('FastBrowser routes patchright through ManagedPatchrightRuntime on linux and supports windows patchright + shared cloakbrowser profiles', async () => {
   const seen = [];
   const fakeRuntime = (name) => {
     const targets = new Map();
@@ -183,10 +184,60 @@ test('FastBrowser routes patchright through ManagedPatchrightRuntime with isolat
   assert.equal(cb.browser_profile, 'dot');
   assert.equal(cb.active_tab, 'CLOAK-TAB-1');
 
+  const winCalls = [];
+  const winRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'wh-win-pr-'));
+  const winLocalAppData = path.join(winRoot, 'AppData', 'Local');
+  await fs.mkdir(winLocalAppData, { recursive: true });
+  try {
+    const winProcess = async (cmd, args) => {
+      winCalls.push({ cmd, args });
+      if (cmd.endsWith('cmd.exe') && args.includes('%LOCALAPPDATA%')) return { code: 0, stdout: 'C:\\Users\\Hamza\\AppData\\Local', stderr: '' };
+      if (cmd.endsWith('cmd.exe') && args.includes('node')) return { code: 0, stdout: 'C:\\Program Files\\nodejs\\node.exe', stderr: '' };
+      if (cmd === 'wslpath' && args[1] === 'C:\\Users\\Hamza\\AppData\\Local') return { code: 0, stdout: winLocalAppData, stderr: '' };
+      if (cmd === 'wslpath') return { code: 0, stdout: '/mnt/c/Program Files/nodejs/node.exe', stderr: '' };
+      const helper = args[0] || '';
+      if (helper.endsWith('windows-patchright.cjs')) {
+        return { code: 0, stdout: JSON.stringify({ port: 49111, browserUrl: 'http://127.0.0.1:49111', wsEndpoint: 'ws://127.0.0.1:49111/devtools/browser/pr', backend: 'patchright', launched: true }), stderr: '' };
+      }
+      if (helper.endsWith('windows-cloakbrowser.cjs')) {
+        return { code: 0, stdout: JSON.stringify({ port: 49112, browserUrl: 'http://127.0.0.1:49112', wsEndpoint: 'ws://127.0.0.1:49112/devtools/browser/cb', backend: 'cloakbrowser', launched: true }), stderr: '' };
+      }
+      throw new Error(`unexpected command: ${cmd} ${args.join(' ')}`);
+    };
+    const prWin = await ensureWindowsChrome({ processRunner: winProcess, backend: 'patchright', profile: 'dot', swap: true });
+    const cbWin = await ensureWindowsChrome({ processRunner: winProcess, backend: 'cloakbrowser', profile: 'dot', swap: true });
+    assert.equal(prWin.profileDir, cbWin.profileDir);
+    assert.equal(prWin.windowsProfileDir, cbWin.windowsProfileDir);
+    assert.equal(prWin.backend, 'patchright');
+    assert.equal(cbWin.backend, 'cloakbrowser');
+    const prHelperCall = winCalls.find(c => c.args[0]?.endsWith('windows-patchright.cjs'));
+    const cbHelperCall = winCalls.find(c => c.args[0]?.endsWith('windows-cloakbrowser.cjs'));
+    assert.equal(JSON.parse(prHelperCall.args[4]).swap, true);
+    assert.equal(JSON.parse(cbHelperCall.args[4]).swap, true);
+  } finally {
+    await fs.rm(winRoot, { recursive: true, force: true });
+  }
+
+  // Invalid Patchright/CloakBrowser config must propagate instead of silently dropping proxy/options.
+  const badConfigRunner = new AgentBrowserRunner({
+    linuxBackendResolve: async () => {
+      const err = new Error('BROWSER_FAST_CONFIG_INVALID: patchright profile dot.proxy.server is required');
+      err.code = 'BROWSER_FAST_CONFIG_INVALID';
+      throw err;
+    },
+    windowsChromeEnsure: async () => {
+      assert.fail('must not launch Windows browser on invalid config');
+    }
+  });
   await assert.rejects(
-    browser.observe({ browser_target: 'windows', browser_backend: 'patchright', scope: 'tabs' }),
-    error => error?.code === 'UNSUPPORTED_BROWSER_BACKEND'
+    badConfigRunner.windowsRuntime('dot', 'patchright'),
+    error => error?.code === 'BROWSER_FAST_CONFIG_INVALID'
   );
+  await assert.rejects(
+    badConfigRunner.windowsRuntime('dot', 'cloakbrowser'),
+    error => error?.code === 'BROWSER_FAST_CONFIG_INVALID'
+  );
+  await badConfigRunner.close();
 
   await browser.close();
   assert.ok(seen.some(e => e.runtime === 'patchright' && e.op === 'close'));

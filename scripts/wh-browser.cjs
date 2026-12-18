@@ -7,7 +7,9 @@
 //        wh-browser status                             (running daemons)
 //        wh-browser profile list|add|remove ...        (manage CloakBrowser profiles)
 //        wh-browser proxy set <profile> <url|off>      (set or clear profile proxy)
-//        wh-browser open|login [profile] [url]         (launch visible CloakBrowser for manual login)
+//        wh-browser open|login [--windows] [--backend chrome|patchright|cloakbrowser] [--swap] [profile] [url]
+//        wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]
+//        wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--from-backend ...] [--url URL] [--close-source] [--swap]
 const { spawn, spawnSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
@@ -329,25 +331,24 @@ function redactProxy(proxy) {
 }
 
 async function profileLiveStatus(name, profilesDir = CLOAK_PROFILES_DIR) {
-  const portFile = path.join(profilesDir, name, "DevToolsActivePort");
+  const dir = path.join(profilesDir, name);
+  const portFile = path.join(dir, "DevToolsActivePort");
   if (!fs.existsSync(portFile)) return "stopped";
   const [rawPort] = safeRead(portFile).trim().split(/\r?\n/);
   const port = Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return "stale";
   try {
     const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(300) });
-    return res.ok ? `running:${port}` : "stale";
+    if (!res.ok) return "stale";
+    let owner = null;
+    try {
+      const m = JSON.parse(safeRead(path.join(dir, ".wh-browser-session.json")));
+      if (m?.port === port && m?.backend) owner = m.backend;
+    } catch {}
+    return owner ? `running:${owner}:${port}` : `running:${port}`;
   } catch {
     return "stopped";
   }
-}
-
-function requireV2CloakConfig() {
-  const cfg = readBrowserFastConfig();
-  if (cfg.version !== 2 || !cfg.cloakbrowser?.profiles) {
-    throw new Error(`Expected V2 CloakBrowser config at ${BROWSER_FAST_CONFIG}`);
-  }
-  return cfg;
 }
 
 async function handleProfileCommand(args) {
@@ -358,6 +359,17 @@ async function handleProfileCommand(args) {
       console.log(JSON.stringify({ version: cfg.version, linux: cfg.linux }, null, 2));
       return;
     }
+    const sharedNames = new Set([
+      ...Object.keys(cfg.cloakbrowser?.profiles || {}),
+      ...Object.keys(cfg.patchright?.profiles || {})
+    ]);
+    for (const dir of [CLOAK_PROFILES_DIR, PATCHRIGHT_PROFILES_DIR]) {
+      try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isDirectory() && PROFILE_RE.test(entry.name)) sharedNames.add(entry.name);
+        }
+      } catch {}
+    }
     const profiles = await Promise.all(Object.entries(cfg.cloakbrowser?.profiles || {}).map(async ([key, p]) => ({
       name: key,
       default: cfg.linux?.browser === "cloakbrowser" && cfg.linux?.profile === key,
@@ -365,16 +377,14 @@ async function handleProfileCommand(args) {
       humanize: p.humanize ?? true,
       proxy: redactProxy(p.proxy),
       geoip: p.geoip ?? false,
-      status: await profileLiveStatus(key),
+      status: await profileLiveStatus(key, CLOAK_PROFILES_DIR),
     })));
-    let patchrightNames = new Set(Object.keys(cfg.patchright?.profiles || {}));
-    try {
-      for (const entry of fs.readdirSync(PATCHRIGHT_PROFILES_DIR, { withFileTypes: true })) {
-        if (entry.isDirectory() && PROFILE_RE.test(entry.name)) patchrightNames.add(entry.name);
-      }
-    } catch {}
-    const patchright_profiles = await Promise.all([...patchrightNames].sort().map(async (key) => {
+    const patchright_profiles = await Promise.all([...sharedNames].sort().map(async (key) => {
       const p = cfg.patchright?.profiles?.[key] || {};
+      const inShared = fs.existsSync(path.join(CLOAK_PROFILES_DIR, key));
+      const status = inShared
+        ? await profileLiveStatus(key, CLOAK_PROFILES_DIR)
+        : await profileLiveStatus(key, PATCHRIGHT_PROFILES_DIR);
       return {
         name: key,
         default: cfg.linux?.browser === "patchright" && (cfg.linux?.profile || "default") === key,
@@ -383,7 +393,7 @@ async function handleProfileCommand(args) {
         humanPreset: p.humanPreset ?? "default",
         channel: p.executablePath ? undefined : (p.channel ?? "chrome"),
         proxy: redactProxy(p.proxy),
-        status: await profileLiveStatus(key, PATCHRIGHT_PROFILES_DIR),
+        status,
       };
     }));
     console.log(JSON.stringify({
@@ -464,6 +474,34 @@ async function handleProfileCommand(args) {
   throw new Error("usage: wh-browser profile <list|add <name> [--backend patchright|cloakbrowser] [--headless] [--no-humanize] [--human-preset default|careful] [--proxy URL] [--geoip] [--default]|remove <name> [--backend patchright|cloakbrowser]>");
 }
 
+function requireV2CloakConfig() {
+  const cfg = readBrowserFastConfig();
+  if (cfg.version !== 2 || !cfg.cloakbrowser?.profiles) {
+    throw new Error(`Expected V2 CloakBrowser config at ${BROWSER_FAST_CONFIG}`);
+  }
+  return cfg;
+}
+
+function ensureCloakProfileInConfig(name) {
+  const cfg = readBrowserFastConfig();
+  if (cfg.version !== 2) return cfg;
+  cfg.cloakbrowser ??= { profiles: {} };
+  cfg.cloakbrowser.profiles ??= {};
+  if (!cfg.cloakbrowser.profiles[name]) {
+    const pr = cfg.patchright?.profiles?.[name] || {};
+    cfg.cloakbrowser.profiles[name] = {
+      headless: pr.headless ?? false,
+      humanize: pr.humanize ?? true,
+      ...(pr.humanPreset ? { humanPreset: pr.humanPreset } : {}),
+      ...(pr.proxy ? { proxy: pr.proxy } : {}),
+      ...(pr.locale ? { locale: pr.locale } : {}),
+      ...(pr.timezone ? { timezone: pr.timezone } : {}),
+    };
+    writeBrowserFastConfig(cfg);
+  }
+  return cfg;
+}
+
 function handleProxyCommand(args) {
   const [sub, name, value, ...rest] = args;
   if (sub !== "set" || !name || !value) {
@@ -497,6 +535,8 @@ async function handleOpenCommand(args) {
   let profile;
   let url;
   let backend;
+  let target = "linux";
+  let swap = false;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--backend" || arg === "-b") {
@@ -504,19 +544,48 @@ async function handleOpenCommand(args) {
       if (!["chrome", "patchright", "cloakbrowser"].includes(backend)) {
         throw new Error("--backend must be chrome, patchright, or cloakbrowser");
       }
+    } else if (arg === "--target" || arg === "-t") {
+      target = args[++i];
+      if (!["linux", "windows"].includes(target)) {
+        throw new Error("--target must be linux or windows");
+      }
+    } else if (arg === "--windows" || arg === "-w") {
+      target = "windows";
+    } else if (arg === "--swap") {
+      swap = true;
     } else if (!url && /^https?:\/\//i.test(arg)) url = arg;
     else if (!profile) profile = validProfileName(arg);
     else if (!url) url = arg;
-    else throw new Error("usage: wh-browser open [--backend chrome|patchright|cloakbrowser] [profile] [url]");
+    else throw new Error("usage: wh-browser open [--windows|--target linux|windows] [--backend chrome|patchright|cloakbrowser] [--swap] [profile] [url]");
   }
   if (!backend) {
     const cfg = readBrowserFastConfig();
     backend = ["chrome", "patchright", "cloakbrowser"].includes(cfg?.linux?.browser)
       ? cfg.linux.browser
-      : "cloakbrowser";
+      : "patchright";
+  }
+  if (swap) {
+    if (!["patchright", "cloakbrowser"].includes(backend)) {
+      throw new Error("--swap is supported for patchright and cloakbrowser shared profiles");
+    }
+    const effectiveProfile = profile || (backend === "cloakbrowser" ? "x-main" : "default");
+    if (target === "windows") {
+      const { ensureWindowsChrome } = await import(`${P}/browser/windows-chrome-runtime.mjs`);
+      const { resolveWindowsProfileOptions } = await import(`${P}/browser-fast/browser-backend-config.mjs`);
+      const options = await resolveWindowsProfileOptions(backend, effectiveProfile);
+      const opts = backend === "cloakbrowser" ? { cloakOptions: options } : { patchrightOptions: options };
+      await ensureWindowsChrome({ backend, profile: effectiveProfile, swap: true, ...opts });
+    } else {
+      if (backend === "cloakbrowser") ensureCloakProfileInConfig(effectiveProfile);
+      const { resolveLinuxBrowserBackend } = await import(`${P}/browser-fast/browser-backend-config.mjs`);
+      await resolveLinuxBrowserBackend({ browser: backend, profile: effectiveProfile });
+      const { closeLinuxProfile } = await import(`${P}/browser-fast/cloakbrowser-runtime.mjs`);
+      await closeLinuxProfile(effectiveProfile);
+    }
+    profile = effectiveProfile;
   }
   await ensure("fast");
-  const observeArgs = { browser_target: "linux", browser_backend: backend, scope: "compact" };
+  const observeArgs = { browser_target: target, browser_backend: backend, scope: "compact" };
   if (profile) observeArgs.browser_profile = profile;
   const obs = await call("fast", "tools/call", { name: "observe", arguments: observeArgs });
   if (obs.error || obs.result?.isError) {
@@ -530,7 +599,7 @@ async function handleOpenCommand(args) {
     const exec = await call("fast", "tools/call", {
       name: "execute",
       arguments: {
-        browser_target: "linux",
+        browser_target: target,
         browser_backend: state.browser_backend || backend,
         ...(state.browser_profile ? { browser_profile: state.browser_profile } : {}),
         tab: activeTab,
@@ -547,12 +616,123 @@ async function handleOpenCommand(args) {
     finalUrl = execState.final_state?.origin || url;
   }
   console.log(JSON.stringify({
+    target,
     backend: state.browser_backend || backend,
     profile: state.browser_profile,
+    ...(swap ? { swapped: true } : {}),
     active_tab: activeTab,
     url: finalUrl,
     tabs: state.tabs?.length ?? 0,
   }, null, 2));
+}
+
+async function handleSwapCommand(args) {
+  let target;
+  const positional = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--windows" || arg === "-w") target = "windows";
+    else if (arg === "--linux" || arg === "-l") target = "linux";
+    else if (arg === "--target" || arg === "-t") {
+      target = args[++i];
+      if (!["linux", "windows"].includes(target)) throw new Error("--target must be linux or windows");
+    } else positional.push(arg);
+  }
+  const [profile, backend, url, ...extra] = positional;
+  if (!profile || !["patchright", "cloakbrowser"].includes(backend) || extra.length > 0) {
+    throw new Error("usage: wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]");
+  }
+  validProfileName(profile);
+  if (!target) {
+    const linuxRunning = (await profileLiveStatus(profile, CLOAK_PROFILES_DIR)).startsWith("running:");
+    let winRunning = false;
+    const wsl = isWslHost();
+    if (wsl) {
+      try {
+        const winRuntime = await import(`${P}/browser/windows-chrome-runtime.mjs`);
+        if (typeof winRuntime.readWindowsProfileEndpoint === "function") {
+          winRunning = Boolean(await winRuntime.readWindowsProfileEndpoint({ profile }).catch(() => null));
+        }
+      } catch {}
+    }
+    if (linuxRunning && winRunning) {
+      throw new Error(`Profile ${profile} is running on both Linux and Windows; specify --linux or --windows`);
+    }
+    if (linuxRunning) target = "linux";
+    else if (winRunning) target = "windows";
+    else target = wsl ? "windows" : "linux";
+  }
+  return handleOpenCommand([
+    "--target", target,
+    "--backend", backend,
+    "--swap",
+    profile,
+    ...(url ? [url] : [])
+  ]);
+}
+
+async function handleHandoffCommand(args) {
+  let backend;
+  let fromBackend;
+  let url;
+  let closeSource = false;
+  let swap = false;
+  const positional = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--backend" || arg === "-b") {
+      backend = args[++i];
+      if (!["patchright", "cloakbrowser"].includes(backend)) throw new Error("--backend must be patchright or cloakbrowser");
+    } else if (arg === "--from-backend") {
+      fromBackend = args[++i];
+      if (!["patchright", "cloakbrowser"].includes(fromBackend)) throw new Error("--from-backend must be patchright or cloakbrowser");
+    } else if (arg === "--url") {
+      url = args[++i];
+      if (!url || !/^https?:\/\//i.test(url)) throw new Error("--url requires an http(s) URL");
+    } else if (arg === "--close-source") {
+      closeSource = true;
+    } else if (arg === "--swap") {
+      swap = true;
+    } else positional.push(arg);
+  }
+  const [profile, to, ...extra] = positional;
+  if (!profile || !["windows", "linux"].includes(to) || extra.length > 0) {
+    throw new Error("usage: wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--from-backend patchright|cloakbrowser] [--url URL] [--close-source] [--swap]");
+  }
+  validProfileName(profile);
+  const cfg = readBrowserFastConfig();
+  const destBackend = backend || (["patchright", "cloakbrowser"].includes(cfg?.linux?.browser) ? cfg.linux.browser : "patchright");
+  if (to === "linux") {
+    if (destBackend === "cloakbrowser") ensureCloakProfileInConfig(profile);
+    const { resolveLinuxBrowserBackend } = await import(`${P}/browser-fast/browser-backend-config.mjs`);
+    await resolveLinuxBrowserBackend({ browser: destBackend, profile });
+  }
+
+  const { resolveWindowsProfileOptions } = await import(`${P}/browser-fast/browser-backend-config.mjs`);
+  const { handoffProfile } = await import(`${P}/browser/session-handoff.mjs`);
+  const destOptions = to === "windows" ? await resolveWindowsProfileOptions(destBackend, profile) : {};
+  const result = await handoffProfile({
+    profile,
+    to,
+    backend: destBackend,
+    fromBackend,
+    url,
+    closeSource,
+    swap,
+    ...(destBackend === "cloakbrowser" ? { cloakOptions: destOptions } : { patchrightOptions: destOptions }),
+    startLinuxDestination: async ({ profile: prof, backend: bk }) => {
+      await ensure("fast");
+      const obs = await call("fast", "tools/call", {
+        name: "observe",
+        arguments: { browser_target: "linux", browser_backend: bk, browser_profile: prof, scope: "compact" }
+      });
+      if (obs.error || obs.result?.isError) {
+        const text = obs.error?.message || obs.result?.content?.map((c) => c.text).join("\n") || "observe failed";
+        throw new Error(text);
+      }
+    }
+  });
+  console.log(JSON.stringify(result, null, 2));
 }
 
 // ---------- daily tier: the user's own everyday browser through browse (no daemon of ours)
@@ -660,6 +840,8 @@ async function main() {
   if (tier === "profile") return handleProfileCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "proxy") return handleProxyCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "open" || tier === "login") return handleOpenCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
+  if (tier === "swap") return handleSwapCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
+  if (tier === "handoff") return handleHandoffCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (cmd === "stop") {
     for (const t of tier === "all" ? Object.keys(servers) : [tier]) {
       if (!(await alive(t))) continue;
