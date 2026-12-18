@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
@@ -505,7 +506,20 @@ export class AgentBrowserRunner {
     };
   }
 
-  async windowsReadOnlyProbe({ browserBackend, browserProfile }, mode, payload = {}, signal, { retried = false } = {}) {
+  async windowsReadOnlyProbe(selection, mode, payload = {}, signal) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.windowsProbeOnce(selection, mode, payload, signal);
+      } catch (error) {
+        // Eval can submit a form. A lost response cannot establish whether it ran.
+        if (!['inventory', 'health', 'watch'].includes(mode) ||
+            error?.code !== 'WINDOWS_INTEROP_FAILED' || attempt >= 2) throw error;
+        await delay(300 * 3 ** attempt, undefined, { signal });
+      }
+    }
+  }
+
+  async windowsProbeOnce({ browserBackend, browserProfile }, mode, payload, signal, { retried = false } = {}) {
     const key = JSON.stringify([browserBackend, browserProfile]);
     const cached = this.windowsEndpoints.get(key);
     // Plain string endpoints are used by unit tests pointing at local loopback test servers.
@@ -541,65 +555,87 @@ export class AgentBrowserRunner {
       throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'no matching live page in the selected browser');
     }
 
-    const useStdinPayload = mode === 'eval';
-    const args = [endpoint.windowsPageWatchHelper, mode, endpoint.browserUrl, useStdinPayload ? '-' : JSON.stringify(payload)];
     const outcome = await new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(signal.reason);
-      const child = spawn(endpoint.nodeExecutable, args, {
-        cwd: '/mnt/c',
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true
-      });
-      activeChildProcesses.add(child);
+      const identity = JSON.stringify([key, endpoint.browserUrl, endpoint.nodeExecutable, endpoint.windowsPageWatchHelper]);
+      const idle = this.idleProbe;
+      this.idleProbe = null;
+      clearTimeout(idle?.timer);
+      const reuse = idle?.identity === identity && idle.child.exitCode === null && !idle.child.killed;
+      if (idle && !reuse) idle.child.stdin.end();
+      const child = reuse ? idle.child : spawn(endpoint.nodeExecutable,
+        [endpoint.windowsPageWatchHelper, mode, endpoint.browserUrl, '-', '--pipe'], {
+          cwd: existsSync('/mnt/c') ? '/mnt/c' : undefined,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+          windowsHide: true
+        });
+      if (!reuse) {
+        activeChildProcesses.add(child);
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdin.on('error', () => {});
+        child.once('close', () => {
+          activeChildProcesses.delete(child);
+          if (this.idleProbe?.child === child) {
+            clearTimeout(this.idleProbe.timer);
+            this.idleProbe = null;
+          }
+        });
+      }
       let stdout = '';
       let stderr = '';
       let settled = false;
-
-      const cleanup = () => {
-        activeChildProcesses.delete(child);
-        signal?.removeEventListener('abort', onAbort);
-      };
+      let reusable = false;
       const finish = (err, val) => {
         if (settled) return;
         settled = true;
-        cleanup();
+        signal?.removeEventListener('abort', onAbort);
+        child.stdout.off('data', onData);
+        child.stderr.off('data', onErrorData);
+        child.off('error', onError);
+        child.off('close', onClose);
+        if (reusable && !this.closed && !this.idleProbe) {
+          // Keep at most one idle process. Concurrent watches never queue behind each other.
+          const timer = setTimeout(() => {
+            this.idleProbe = null;
+            child.stdin.end();
+          }, 300000);
+          timer.unref();
+          this.idleProbe = { identity, child, timer };
+        } else {
+          child.stdin.end();
+          if (!reusable) child.kill();
+        }
         if (err) reject(err);
         else resolve(val);
       };
-      const onAbort = () => {
-        try { child.stdin.end(); } catch {}
-        try { child.kill('SIGTERM'); } catch {}
-        finish(signal.reason);
+      const onAbort = () => finish(signal.reason);
+      const onError = error => finish(fastError('WINDOWS_INTEROP_FAILED', 'Windows page probe unavailable', error));
+      const onErrorData = chunk => { if (stderr.length < 4096) stderr += chunk; };
+      const onClose = () => {
+        if (!stdout.trim() || isWindowsInteropError(stderr)) return onError();
+        parseReply(false);
       };
-      signal?.addEventListener('abort', onAbort, { once: true });
-      child.stdin.on('error', () => {});
-      if (useStdinPayload) {
-        child.stdin.end(JSON.stringify(payload) + '\n');
-      }
-
-      child.stdout.setEncoding('utf8');
-      child.stdout.on('data', chunk => {
+      const onData = chunk => {
         stdout += chunk;
-        if (stdout.length > MAX_OUTPUT_BYTES) {
-          try { child.kill('SIGTERM'); } catch {}
-          finish(fastError('BROWSER_FAST_OUTPUT_LIMIT', 'Windows page probe output exceeded limit'));
-        }
-      });
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => { stderr += chunk; });
-      child.once('error', error => finish(fastError('WINDOWS_INTEROP_FAILED', `Windows page probe failed to start: ${error.message}`, error)));
-      child.once('close', () => {
-        if (settled) return;
+        if (stdout.length > MAX_OUTPUT_BYTES)
+          return finish(fastError('BROWSER_FAST_OUTPUT_LIMIT', 'Windows page probe output exceeded limit'));
+        if (stdout.endsWith('\n')) parseReply(true);
+      };
+      const parseReply = live => {
         let parsed;
         try {
-          parsed = JSON.parse(stdout.trim() || '{}');
+          parsed = JSON.parse(stdout);
         } catch (error) {
-          if (isWindowsInteropError(stderr) || isWindowsInteropError(stdout)) {
-            return finish(fastError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed during Windows page probe'));
-          }
-          return finish(fastError('WINDOWS_PAGE_PROBE_INVALID', stderr.trim() || 'Windows page probe returned invalid JSON', error));
+          if (isWindowsInteropError(stderr) || isWindowsInteropError(stdout)) return onError(error);
+          return finish(fastError('WINDOWS_PAGE_PROBE_INVALID', 'Windows page probe returned invalid JSON', error));
         }
+        reusable = live && parsed?.reusable === true;
         if (parsed.ok === true) return finish(null, { ok: true, result: parsed.result });
+        if (mode === 'watch' && /^document changed (?:or tab closed )?during observation$/.test(parsed.message)) {
+          return finish(fastError('BROWSER_FAST_DOCUMENT_CHANGED', 'Document changed during observation'));
+        }
         if (parsed.code === 'ABORT_ERR') {
           const abortErr = new Error(parsed.message || 'aborted');
           abortErr.name = 'AbortError';
@@ -613,12 +649,20 @@ export class AgentBrowserRunner {
           return finish(null, { stale: true });
         }
         return finish(new Error(parsed.message || stderr.trim() || 'Windows page probe failed'));
+      };
+      child.stdout.on('data', onData);
+      child.stderr.on('data', onErrorData);
+      child.once('error', onError);
+      child.once('close', onClose);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child.stdin.write(JSON.stringify({ mode, payload }) + '\n', error => {
+        if (error && !settled) onError(error);
       });
     });
 
     if (outcome?.stale) {
       if (fromCache && !retried) {
-        return await this.windowsReadOnlyProbe({ browserBackend, browserProfile }, mode, payload, signal, { retried: true });
+        return await this.windowsProbeOnce({ browserBackend, browserProfile }, mode, payload, signal, { retried: true });
       }
       if (mode === 'inventory') return { tabs: [] };
       throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser');
@@ -1150,6 +1194,9 @@ export class AgentBrowserRunner {
 
   async close() {
     this.closed = true;
+    clearTimeout(this.idleProbe?.timer);
+    this.idleProbe?.child.stdin.end();
+    this.idleProbe = null;
     if (this.processRunner === runProcess) await reapActiveChildProcesses();
     const sessions = [...this.linuxSessions];
     this.linuxSessions.clear();

@@ -285,6 +285,7 @@ async function runReadPage(browserUrl, tab, options) {
     offClose();
     process.off('SIGTERM', onSignal);
     process.off('SIGINT', onSignal);
+    process.stdin.off('end', onSignal);
     await cleanupRemote();
     cdp.close();
   }
@@ -359,6 +360,10 @@ async function main() {
     payloadText = await readStdinLine();
   }
   const payload = payloadText ? JSON.parse(payloadText) : {};
+  return probe(mode, browserUrl, payload);
+}
+
+async function probe(mode, browserUrl, payload) {
   if (!browserUrl || !/^http:\/\/127\.0\.0\.1:\d+$/.test(browserUrl)) {
     throw new Error('browserUrl must be a loopback http://127.0.0.1:<port> URL');
   }
@@ -369,13 +374,33 @@ async function main() {
   throw new Error(`unknown probe mode: ${mode}`);
 }
 
-main().then(
-  result => process.stdout.write(JSON.stringify({ ok: true, result }), () => process.exit(0)),
-  error => {
-    process.stdout.write(JSON.stringify({
-      ok: false,
-      code: error?.code || (error?.name === 'AbortError' ? 'ABORT_ERR' : undefined),
-      message: error instanceof Error ? error.message : String(error)
-    }), () => process.exit(0));
+function failure(error) {
+  return {
+    ok: false,
+    code: error?.code || (error?.name === 'AbortError' ? 'ABORT_ERR' : undefined),
+    message: error instanceof Error ? error.message : String(error)
+  };
+}
+
+// One request at a time on private stdio. Each probe still opens and closes
+// its own CDP connection, so tab identity is checked on every request.
+async function serve(browserUrl) {
+  const lines = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+  for await (const line of lines) {
+    let reply;
+    try {
+      const { mode, payload } = JSON.parse(line);
+      reply = { ok: true, result: await probe(mode, browserUrl, payload) };
+    } catch (error) {
+      reply = failure(error);
+    }
+    process.stdout.write(JSON.stringify({ ...reply, reusable: true }) + '\n');
   }
-);
+}
+
+if (process.argv[5] === '--pipe') {
+  serve(process.argv[3]).catch(() => process.exit(1));
+} else {
+  main().then(result => ({ ok: true, result }), failure)
+    .then(reply => process.stdout.write(JSON.stringify(reply), () => process.exit(0)));
+}

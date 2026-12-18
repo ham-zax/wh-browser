@@ -589,3 +589,31 @@ test('invalid Linux destination fails before Windows handoff starts', async t =>
     path.resolve(DIR, '../../../scripts/wh-browser.cjs'), 'handoff', 'work', 'linux', '--backend', 'patchright', '--close-source'
   ], { env: { ...process.env, HOME: root, WH_PROVIDERS: root } }), /proxy.server is required/);
 });
+
+test('a pinned Windows endpoint reuses one helper, recovers its loss and cancels cleanly', {timeout:15000}, async t => {
+  const { AgentBrowserRunner } = await import('../../browser-fast/server.mjs');
+  const srv = await startMockCdpServer(null, {
+    initialUrl:'https://example.org', title:'example',
+    evalImpl: () => ({result:{type:'object',value:{ready:true}}})
+  });
+  const runner = new AgentBrowserRunner();
+  t.after(async () => { await runner.close(); await srv.close(); });
+  const selection = {browserBackend:'chrome',browserProfile:'test'};
+  runner.windowsEndpoints.set(JSON.stringify(Object.values(selection)), {
+    browserUrl:srv.browserUrl, nodeExecutable:process.execPath, windowsPageWatchHelper:WIN_PAGE_WATCH
+  });
+  const probe = (mode,signal) => runner.windowsReadOnlyProbe(selection,mode,{tab:'TAB-1',expression:'true'},signal);
+  assert.equal((await probe('health')).ready,true);
+  const child = runner.idleProbe?.child;
+  assert.ok(child?.pid);
+  assert.equal((await probe('eval')).result.ready,true);
+  assert.equal(runner.idleProbe.child,child);
+  await new Promise(resolve => { child.once('close',resolve); child.kill(); });
+  assert.equal((await probe('health')).ready,true);
+  assert.notEqual(runner.idleProbe.child,child);
+  const abort = new AbortController();
+  const pending = probe('health',abort.signal);
+  abort.abort();
+  await assert.rejects(pending,{name:'AbortError'});
+  assert.equal((await probe('health')).ready,true);
+});

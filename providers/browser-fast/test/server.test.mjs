@@ -1767,3 +1767,31 @@ test('execute claims click-followed popups on their own sessionTab and releases 
   });
   assert.deepEqual(released, [{ target: 'linux', browserBackend: 'cloakbrowser', browserProfile: 'x-main', tab: 'POPUP-1' }]);
 });
+
+test('Windows probes recover empty-stdout vsock failures without replaying eval', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wh-vsock-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const helper = path.join(dir, 'probe.cjs');
+  await fs.writeFile(helper, `
+    const fs = require('node:fs');
+    const marker = __filename + process.argv[2];
+    if (process.argv[2] === "watch") {
+      console.log(JSON.stringify({ok:false,message:"document changed during observation"}));
+      process.exit(0);
+    }
+    if (!fs.existsSync(marker)) {
+      fs.writeFileSync(marker, '');
+      console.error('WSL ERROR: UtilAcceptVsock: accept4 failed 110');
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ok:true,result:{ready:true}}));
+  `);
+  const runner = new AgentBrowserRunner();
+  const selection = { browserBackend:'cloakbrowser', browserProfile:'test' };
+  runner.windowsEndpoints.set(JSON.stringify(Object.values(selection)), {
+    browserUrl:'http://localhost', nodeExecutable:process.execPath, windowsPageWatchHelper:helper
+  });
+  assert.deepEqual(await runner.windowsReadOnlyProbe(selection, 'health'), {ready:true});
+  await assert.rejects(runner.windowsReadOnlyProbe(selection, 'eval'), {code:'WINDOWS_INTEROP_FAILED'});
+  await assert.rejects(runner.windowsReadOnlyProbe(selection, 'watch'), {code:'BROWSER_FAST_DOCUMENT_CHANGED'});
+});
