@@ -1554,6 +1554,31 @@ test('TAB_CONTEXT_MISMATCH distinguishes still-open unfocused tabs from closed t
   assert.match(closed.contextError, /TAB_CONTEXT_MISMATCH/);
   assert.match(closed.contextError, /no longer open/);
   assert.match(closed.contextError, /observe\(\) without tab/);
+
+  // FastBrowser.inspect preserves distinct sanitized codes for inactive tab, closed tab, and Windows interop failure.
+  const browser = new FastBrowser({ runner, defaultTarget: 'linux' });
+  await assert.rejects(
+    browser.inspect({ tab: 'TAB-BG', kind: 'console' }),
+    error => error?.code === 'TAB_CONTEXT_MISMATCH'
+  );
+  await assert.rejects(
+    browser.inspect({ tab: 'TAB-GONE', kind: 'console' }),
+    error => error?.code === 'BROWSER_FAST_TAB_NOT_FOUND'
+  );
+
+  const interopRunner = new AgentBrowserRunner({
+    linuxBackendResolve: async () => ({ browser: 'chrome', session: 'mcp-browser-fast-linux' }),
+    processRunner: async () => {
+      const err = new Error('WINDOWS_INTEROP_FAILED: WSL-to-Windows interop failed while invoking Windows host process');
+      err.code = 'WINDOWS_INTEROP_FAILED';
+      throw err;
+    }
+  });
+  const interopBrowser = new FastBrowser({ runner: interopRunner, defaultTarget: 'linux' });
+  await assert.rejects(
+    interopBrowser.inspect({ tab: 'TAB-BG', kind: 'console' }),
+    error => error?.code === 'WINDOWS_INTEROP_FAILED'
+  );
 });
 
 test('FastBrowser binds observed tabs across execute, inspect, observe, tab_new, tab_close, and rejects conflicting selectors', async t => {

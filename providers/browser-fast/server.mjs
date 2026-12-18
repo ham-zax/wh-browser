@@ -10,7 +10,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import daemonIdentity from '../../lib/daemon-identity.cjs';
 import { createStdioErrorReporter } from '../../lib/stdio-diagnostics.mjs';
-import { ensureWindowsChrome, readWindowsProfileEndpoint } from '../browser/windows-chrome-runtime.mjs';
+import { ensureWindowsChrome, isWindowsInteropError, readWindowsProfileEndpoint } from '../browser/windows-chrome-runtime.mjs';
 import {
   OWNER_BROWSER_FAST_ENV_KEYS,
   defaultBrowserTarget,
@@ -446,9 +446,15 @@ export class AgentBrowserRunner {
     try {
       result = JSON.parse(wrapped.stdout || '{}');
     } catch (error) {
+      if (isWindowsInteropError(wrapped.stderr) || isWindowsInteropError(wrapped.stdout)) {
+        throw fastError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed while invoking Windows Agent Browser');
+      }
       throw fastError('WINDOWS_AGENT_BROWSER_HELPER_INVALID', wrapped.stderr || 'Windows Agent Browser helper returned invalid JSON', error);
     }
     if (wrapped.code !== 0 || result?.error) {
+      if (isWindowsInteropError(wrapped.stderr) || isWindowsInteropError(result?.error)) {
+        throw fastError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed while invoking Windows Agent Browser');
+      }
       throw fastError('WINDOWS_AGENT_BROWSER_HELPER_FAILED', result?.error || wrapped.stderr || `Windows Agent Browser helper exited ${wrapped.code}`);
     }
     const normalized = {
@@ -499,7 +505,7 @@ export class AgentBrowserRunner {
     };
   }
 
-  async windowsReadOnlyProbe({ browserBackend, browserProfile }, mode, payload = {}, signal) {
+  async windowsReadOnlyProbe({ browserBackend, browserProfile }, mode, payload = {}, signal, { retried = false } = {}) {
     const key = JSON.stringify([browserBackend, browserProfile]);
     const cached = this.windowsEndpoints.get(key);
     // Plain string endpoints are used by unit tests pointing at local loopback test servers.
@@ -507,20 +513,37 @@ export class AgentBrowserRunner {
     signal?.throwIfAborted();
 
     let endpoint = cached && cached.browserUrl && cached.nodeExecutable && cached.windowsPageWatchHelper ? cached : null;
+    const fromCache = Boolean(endpoint);
     if (!endpoint) {
       if (this.processRunner !== runProcess) return null;
-      endpoint = await readWindowsProfileEndpoint({
-        profile: browserProfile,
-        backend: browserBackend
-      }).catch(() => null);
+      try {
+        endpoint = await readWindowsProfileEndpoint({
+          profile: browserProfile,
+          backend: browserBackend
+        });
+      } catch (error) {
+        if (error?.code === 'WINDOWS_INTEROP_FAILED') {
+          throw fastError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed while probing Windows browser endpoint', error);
+        }
+        endpoint = null;
+      }
+      if (endpoint?.browserUrl && endpoint?.nodeExecutable && endpoint?.windowsPageWatchHelper) {
+        this.windowsEndpoints.set(key, {
+          wsEndpoint: endpoint.wsEndpoint,
+          browserUrl: endpoint.browserUrl,
+          nodeExecutable: endpoint.nodeExecutable,
+          windowsPageWatchHelper: endpoint.windowsPageWatchHelper
+        });
+      }
     }
     if (!endpoint) {
       if (mode === 'inventory') return { tabs: [] };
       throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'no matching live page in the selected browser');
     }
 
-    const args = [endpoint.windowsPageWatchHelper, mode, endpoint.browserUrl, JSON.stringify(payload)];
-    return await new Promise((resolve, reject) => {
+    const useStdinPayload = mode === 'eval';
+    const args = [endpoint.windowsPageWatchHelper, mode, endpoint.browserUrl, useStdinPayload ? '-' : JSON.stringify(payload)];
+    const outcome = await new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(signal.reason);
       const child = spawn(endpoint.nodeExecutable, args, {
         cwd: '/mnt/c',
@@ -549,6 +572,10 @@ export class AgentBrowserRunner {
         finish(signal.reason);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
+      child.stdin.on('error', () => {});
+      if (useStdinPayload) {
+        child.stdin.end(JSON.stringify(payload) + '\n');
+      }
 
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', chunk => {
@@ -560,32 +587,43 @@ export class AgentBrowserRunner {
       });
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', chunk => { stderr += chunk; });
-      child.once('error', error => finish(fastError('WINDOWS_PAGE_PROBE_FAILED', error.message, error)));
+      child.once('error', error => finish(fastError('WINDOWS_INTEROP_FAILED', `Windows page probe failed to start: ${error.message}`, error)));
       child.once('close', () => {
         if (settled) return;
         let parsed;
         try {
           parsed = JSON.parse(stdout.trim() || '{}');
         } catch (error) {
+          if (isWindowsInteropError(stderr) || isWindowsInteropError(stdout)) {
+            return finish(fastError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed during Windows page probe'));
+          }
           return finish(fastError('WINDOWS_PAGE_PROBE_INVALID', stderr.trim() || 'Windows page probe returned invalid JSON', error));
         }
-        if (parsed.ok === true) return finish(null, parsed.result);
+        if (parsed.ok === true) return finish(null, { ok: true, result: parsed.result });
         if (parsed.code === 'ABORT_ERR') {
           const abortErr = new Error(parsed.message || 'aborted');
           abortErr.name = 'AbortError';
           return finish(abortErr);
         }
-        if (parsed.code === 'BROWSER_FAST_TAB_NOT_FOUND' || parsed.code === 'INVALID_ARGUMENT') {
+        if (parsed.code === 'BROWSER_FAST_TAB_NOT_FOUND' || parsed.code === 'INVALID_ARGUMENT' || parsed.code === 'BROWSER_FAST_INSPECT_FAILED') {
           return finish(fastError(parsed.code, parsed.message || 'probe failed'));
         }
         if (/ECONNREFUSED|fetch failed|CDP connect timeout/i.test(parsed.message || '')) {
           this.windowsEndpoints.delete(key);
-          if (mode === 'inventory') return finish(null, { tabs: [] });
-          return finish(fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser'));
+          return finish(null, { stale: true });
         }
         return finish(new Error(parsed.message || stderr.trim() || 'Windows page probe failed'));
       });
     });
+
+    if (outcome?.stale) {
+      if (fromCache && !retried) {
+        return await this.windowsReadOnlyProbe({ browserBackend, browserProfile }, mode, payload, signal, { retried: true });
+      }
+      if (mode === 'inventory') return { tabs: [] };
+      throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser');
+    }
+    return outcome.result;
   }
 
   linuxSession(backend, sessionTab) {
@@ -1769,9 +1807,37 @@ export class FastBrowser {
         if (clear) command.push('--clear');
         if (filter !== undefined) command.push('--filter', requiredString(filter, 'filter'));
         break;
-      case 'eval':
-        command = ['eval', requiredString(expression, 'expression')];
+      case 'eval': {
+        const evalExpression = requiredString(expression, 'expression');
+        if (target === 'windows' && typeof this.runner.windowsReadOnlyProbe === 'function') {
+          let probed;
+          try {
+            probed = await this.runner.windowsReadOnlyProbe(
+              selection,
+              'eval',
+              { tab: requestedTab, expression: evalExpression },
+              signal
+            );
+          } catch (error) {
+            if (error?.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
+              this.tabBindings.evict(requestedTab);
+            }
+            throw error;
+          }
+          if (probed !== null) {
+            return {
+              browser_target: target,
+              browser_backend: selection.browserBackend ?? 'chrome',
+              browser_profile: selection.browserProfile ?? null,
+              tab: requestedTab,
+              kind: inspectKind,
+              result: withoutLifecycle(probed)
+            };
+          }
+        }
+        command = ['eval', evalExpression];
         break;
+      }
       case 'vitals':
         command = ['vitals', '--json'];
         break;
@@ -1801,6 +1867,13 @@ export class FastBrowser {
             browserProfile: selection.browserProfile,
             tab: requestedTab
           });
+          throw fastError('BROWSER_FAST_TAB_NOT_FOUND', batch.contextError);
+        }
+        if (batch.contextError.startsWith('WINDOWS_INTEROP_FAILED:')) {
+          throw fastError('WINDOWS_INTEROP_FAILED', batch.contextError.slice('WINDOWS_INTEROP_FAILED:'.length).trim());
+        }
+        if (batch.contextError.startsWith('TAB_CONTEXT_MISMATCH:')) {
+          throw fastError('TAB_CONTEXT_MISMATCH', batch.contextError.slice('TAB_CONTEXT_MISMATCH:'.length).trim());
         }
         throw fastError('BROWSER_FAST_INSPECT_FAILED', batch.contextError);
       }

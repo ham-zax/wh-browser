@@ -290,15 +290,82 @@ async function runReadPage(browserUrl, tab, options) {
   }
 }
 
+async function runEval(browserUrl, tab, expression) {
+  const pages = await listPages(browserUrl);
+  const target = pages.find(p => p.id === tab);
+  if (!target?.webSocketDebuggerUrl) {
+    const err = new Error('no matching live page in the selected browser');
+    err.code = 'BROWSER_FAST_TAB_NOT_FOUND';
+    throw err;
+  }
+
+  const cdp = await connectCdp(target.webSocketDebuggerUrl, 5000);
+  try {
+    const response = await cdp.send('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true
+    }, 25000);
+    if (response.exceptionDetails) {
+      const err = new Error('eval threw an exception in the target tab');
+      err.code = 'BROWSER_FAST_INSPECT_FAILED';
+      throw err;
+    }
+    return {
+      origin: target.url || '',
+      result: response.result ? response.result.value : undefined
+    };
+  } finally {
+    cdp.close();
+  }
+}
+
+function readStdinLine() {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    const onData = chunk => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        cleanup();
+        resolve(buf.slice(0, nl));
+      }
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve(buf.trim());
+    };
+    const onError = err => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onEnd);
+      process.stdin.off('error', onError);
+    };
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', onData);
+    process.stdin.once('end', onEnd);
+    process.stdin.once('error', onError);
+    process.stdin.resume();
+  });
+}
+
 async function main() {
   const [mode, browserUrl, rawPayload] = process.argv.slice(2);
-  const payload = rawPayload ? JSON.parse(rawPayload) : {};
+  let payloadText = rawPayload;
+  if (rawPayload === '-') {
+    payloadText = await readStdinLine();
+  }
+  const payload = payloadText ? JSON.parse(payloadText) : {};
   if (!browserUrl || !/^http:\/\/127\.0\.0\.1:\d+$/.test(browserUrl)) {
     throw new Error('browserUrl must be a loopback http://127.0.0.1:<port> URL');
   }
   if (mode === 'inventory') return await runInventory(browserUrl);
   if (mode === 'health') return await runReadPage(browserUrl, payload.tab, undefined);
   if (mode === 'watch') return await runReadPage(browserUrl, payload.tab, payload.options);
+  if (mode === 'eval') return await runEval(browserUrl, payload.tab, payload.expression);
   throw new Error(`unknown probe mode: ${mode}`);
 }
 

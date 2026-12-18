@@ -42,6 +42,11 @@ function optionalProfileName(value) {
   return value;
 }
 
+export function isWindowsInteropError(text) {
+  return typeof text === 'string'
+    && /(?:UtilAcceptVsock|accept4 failed|vsock|WSL.*interop|interop.*failed)/i.test(text);
+}
+
 export async function runWindowsHostProcess(command, args, { cwd = '/mnt/c', input, acceptNonZero = false } = {}) {
   return await new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -83,6 +88,10 @@ export async function runWindowsHostProcess(command, args, { cwd = '/mnt/c', inp
         stderr: Buffer.concat(stderr).toString('utf8').trim()
       };
       if (result.code !== 0 && !acceptNonZero) {
+        if (isWindowsInteropError(result.stderr) || isWindowsInteropError(result.stdout)) {
+          reject(runtimeError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed while invoking Windows host process'));
+          return;
+        }
         reject(runtimeError('WINDOWS_HOST_COMMAND_FAILED', result.stderr || result.stdout || `${command} exited ${result.code}`));
         return;
       }
@@ -93,11 +102,12 @@ export async function runWindowsHostProcess(command, args, { cwd = '/mnt/c', inp
   });
 }
 
-let hostPromise = null;
+const hostPromises = new WeakMap();
 
 export async function resolveWindowsHost({ processRunner = runWindowsHostProcess } = {}) {
-  if (!hostPromise) {
-    hostPromise = (async () => {
+  let promise = hostPromises.get(processRunner);
+  if (!promise) {
+    promise = (async () => {
       const local = await processRunner(WINDOWS_CMD, ['/d', '/c', 'echo', '%LOCALAPPDATA%'], { cwd: '/mnt/c' });
       const windowsLocalAppData = local.stdout.replace(/\r/g, '').trim();
       if (!/^[A-Za-z]:\\/.test(windowsLocalAppData)) throw runtimeError('WINDOWS_LOCALAPPDATA_INVALID', 'could not resolve Windows LOCALAPPDATA');
@@ -158,11 +168,12 @@ export async function resolveWindowsHost({ processRunner = runWindowsHostProcess
         windowsPageWatchHelper
       };
     })().catch(error => {
-      hostPromise = null;
+      if (hostPromises.get(processRunner) === promise) hostPromises.delete(processRunner);
       throw error;
     });
+    hostPromises.set(processRunner, promise);
   }
-  return hostPromise;
+  return promise;
 }
 
 async function syncCloakLicenseToWindows(localAppData) {
@@ -323,7 +334,12 @@ export async function readWindowsProfileEndpoint({
     'fetch(process.argv[1] + "/json/version", { signal: AbortSignal.timeout(750) }).then(async r => process.exit(r.ok && (await r.json()).webSocketDebuggerUrl === process.argv[2] ? 0 : 1)).catch(() => process.exit(1))',
     browserUrl, wsEndpoint
   ], { cwd: '/mnt/c', acceptNonZero: true });
-  if (probe.code !== 0) return null;
+  if (probe.code !== 0) {
+    if (isWindowsInteropError(probe.stderr) || isWindowsInteropError(probe.stdout)) {
+      throw runtimeError('WINDOWS_INTEROP_FAILED', 'WSL-to-Windows interop failed while probing Windows browser endpoint');
+    }
+    return null;
+  }
 
   return {
     ...host,

@@ -14,6 +14,7 @@ import { acquireLinuxProfileLock } from '../../browser-fast/profile-session.mjs'
 import { ManagedCloakBrowserRuntime, closeLinuxProfile, readCloakBrowserEndpoint } from '../../browser-fast/cloakbrowser-runtime.mjs';
 import { ManagedPatchrightRuntime } from '../../browser-fast/patchright-runtime.mjs';
 import { exportLinuxCookiesOffline, handoffProfile } from '../session-handoff.mjs';
+import { isWindowsInteropError, readWindowsProfileEndpoint } from '../windows-chrome-runtime.mjs';
 
 const execFileAsync = promisify(execFile);
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -263,6 +264,12 @@ test('windows-page-watch.cjs executes inventory, health, and watch over loopback
       if (expr.includes('observeDocumentFn') || expr.includes('MutationObserver')) {
         return { result: { type: 'object', value: { matched: true, timed_out: false, data: 'wake-1', truncated: false } } };
       }
+      if (expr.includes('throw_probe')) {
+        return { exceptionDetails: { text: 'Uncaught', exception: { description: 'Error: secret-expr-detail' } } };
+      }
+      if (expr.includes('board_eval')) {
+        return { result: { type: 'object', value: { state: 'READY', size: expr.length } } };
+      }
       return { result: { type: 'object', value: {} } };
     }
   });
@@ -302,6 +309,53 @@ test('windows-page-watch.cjs executes inventory, health, and watch over loopback
   });
   assert.equal(urlMatch.ok, true);
   assert.deepEqual(urlMatch.result, { matched: true, timed_out: false });
+
+  // Direct CDP eval via stdin handles large (>32 KiB) expressions without argv overflow or focus requirement.
+  const runStdinProbe = (mode, payload) => new Promise((resolve, reject) => {
+    const proc = execFile(process.execPath, [WIN_PAGE_WATCH, mode, srv.browserUrl, '-'], { timeout: 10000 }, (err, stdout) => {
+      if (err) reject(err);
+      else resolve(JSON.parse(stdout));
+    });
+    proc.stdin.end(JSON.stringify(payload) + '\n');
+  });
+  const largeExpr = '/* board_eval ' + 'x'.repeat(36000) + ' */';
+  const ev = await runStdinProbe('eval', { tab: 'TAB-1', expression: largeExpr });
+  assert.equal(ev.ok, true);
+  assert.equal(ev.result.origin, 'https://chatgpt.com/dots/demo');
+  assert.equal(ev.result.result.state, 'READY');
+  assert.equal(ev.result.result.size, largeExpr.length);
+
+  const evErr = await runStdinProbe('eval', { tab: 'TAB-1', expression: 'throw_probe()' });
+  assert.equal(evErr.ok, false);
+  assert.equal(evErr.code, 'BROWSER_FAST_INSPECT_FAILED');
+  assert.equal(evErr.message.includes('secret-expr-detail'), false);
+
+  const evMissing = await runStdinProbe('eval', { tab: 'NO-SUCH-TAB', expression: '1+1' });
+  assert.equal(evMissing.ok, false);
+  assert.equal(evMissing.code, 'BROWSER_FAST_TAB_NOT_FOUND');
+
+  // WSL interop failure during Windows endpoint probe surfaces WINDOWS_INTEROP_FAILED instead of looking like a missing tab.
+  assert.equal(isWindowsInteropError('UtilAcceptVsock:281: accept4 failed 110'), true);
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wh-interop-'));
+  const localAppData = path.join(root, 'AppData', 'Local');
+  const prof = path.join(localAppData, 'mcp-dev-bridge', 'cloakbrowser', 'profiles', 'dot2');
+  await fs.mkdir(prof, { recursive: true });
+  await fs.writeFile(path.join(prof, 'DevToolsActivePort'), '61234\n/devtools/browser/abc\n', 'utf8');
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await assert.rejects(
+    readWindowsProfileEndpoint({
+      profile: 'dot2',
+      backend: 'patchright',
+      processRunner: async (cmd, args) => {
+        if (cmd.endsWith('cmd.exe') && args.includes('%LOCALAPPDATA%')) return { code: 0, stdout: 'C:\\Users\\Hamza\\AppData\\Local', stderr: '' };
+        if (cmd.endsWith('cmd.exe') && args.includes('node')) return { code: 0, stdout: 'C:\\Program Files\\nodejs\\node.exe', stderr: '' };
+        if (cmd === 'wslpath' && args[1] === 'C:\\Users\\Hamza\\AppData\\Local') return { code: 0, stdout: localAppData, stderr: '' };
+        if (cmd === 'wslpath') return { code: 0, stdout: '/mnt/c/Program Files/nodejs/node.exe', stderr: '' };
+        return { code: 1, stdout: '', stderr: '<3>WSL (123) ERROR: UtilAcceptVsock:281: accept4 failed 110' };
+      }
+    }),
+    error => error?.code === 'WINDOWS_INTEROP_FAILED'
+  );
 });
 
 test('exportLinuxCookiesOffline decrypts Chromium v24 v10 cookies and handoffProfile transfers both directions', async t => {
