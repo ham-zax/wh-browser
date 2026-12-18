@@ -336,3 +336,25 @@ test('a Linux-only headless override leaves the same Windows profile visible', a
   assert.equal((await resolve({})).profile.headless, true);
   assert.equal((await resolveWindowsProfileOptions('patchright','dot',resolve)).headless, false);
 });
+
+test('virtual display selects the Linux Chrome wrapper only for headed profiles', async t => {
+  const { resolveWindowsProfileOptions } = await import('../browser-backend-config.mjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wh-display-'));
+  t.after(() => fs.rm(dir, { recursive:true, force:true }));
+  const configFile = path.join(dir, 'browser-fast.json');
+  const save = options => fs.writeFile(configFile, JSON.stringify({
+    version:2, linux:{ browser:'patchright', profile:'dot' },
+    patchright:{ profiles:{ dot:{ linuxVirtualDisplay:true, ...options } } }
+  }));
+  const resolve = args => resolveLinuxBrowserBackend({ configFile, ...args });
+  await save({ linuxHeadless:false });
+  const {profile} = await resolve({});
+  assert.equal(profile.headless, false);
+  assert.equal(path.basename(profile.executablePath), 'virtual-chrome');
+  await fs.access(profile.executablePath, fs.constants.X_OK);
+  const windows = await resolveWindowsProfileOptions('patchright','dot',resolve);
+  assert.equal(windows.channel, 'chrome');
+  assert.equal(windows.executablePath, undefined);
+  await save({ linuxHeadless:true });
+  await assert.rejects(async () => resolve({}), /headed Google Chrome/);
+});

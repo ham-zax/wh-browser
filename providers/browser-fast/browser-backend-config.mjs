@@ -205,9 +205,10 @@ function resolvePatchright(config, requestedProfile, target) {
 
   rejectUnknownKeys(
     raw,
-    new Set(['headless', 'linuxHeadless', 'humanize', 'humanPreset', 'channel', 'executablePath', 'locale', 'timezone', 'extensions', 'proxy', 'stealthArgs']),
+    new Set(['headless', 'linuxHeadless', 'linuxVirtualDisplay', 'humanize', 'humanPreset', 'channel', 'executablePath', 'locale', 'timezone', 'extensions', 'proxy', 'stealthArgs']),
     `browser-fast config patchright.profiles.${profileName}`
   );
+  const virtual = optionalBoolean(raw.linuxVirtualDisplay, 'Patchright linuxVirtualDisplay') && target === 'linux';
   const linuxHeadless = optionalBoolean(raw.linuxHeadless, 'Patchright linuxHeadless');
   const headless = optionalBoolean(raw.headless, `patchright profile ${profileName}.headless`) ?? false;
   const humanize = optionalBoolean(raw.humanize, `patchright profile ${profileName}.humanize`) ?? true;
@@ -223,11 +224,15 @@ function resolvePatchright(config, requestedProfile, target) {
   const proxy = optionalProxy(raw.proxy, `patchright profile ${profileName}.proxy`);
   const stealthArgs = optionalBoolean(raw.stealthArgs, `patchright profile ${profileName}.stealthArgs`);
 
+  if (virtual && (executablePath || (channel && channel !== 'chrome') || (linuxHeadless ?? headless))) {
+    throw configError('BROWSER_FAST_CONFIG_INVALID', 'A virtual display requires headed Google Chrome');
+  }
   const profile = {
     headless: target === 'windows' ? headless : linuxHeadless ?? headless,
     humanize,
     humanPreset,
-    ...(executablePath !== undefined ? { executablePath } : { channel: channel ?? 'chrome' }),
+    ...(virtual ? { executablePath: path.resolve(import.meta.dirname, '../../scripts/virtual-chrome') }
+      : executablePath !== undefined ? { executablePath } : { channel: channel ?? 'chrome' }),
     ...(locale === undefined ? {} : { locale }),
     ...(timezone === undefined ? {} : { timezone }),
     ...(extensions === undefined ? {} : { extensions }),

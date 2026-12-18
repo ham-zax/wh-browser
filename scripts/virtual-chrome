@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset WAYLAND_DISPLAY
+# xvfb-run uses fd 3 internally. Preserve both Playwright transport pipes.
+exec 8<&3 9>&4
+exec xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' \
+  bash -c 'exec google-chrome --ozone-platform=x11 "$@" 3<&8 4>&9 8<&- 9>&-' chrome "$@"
