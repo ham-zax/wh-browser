@@ -322,3 +322,17 @@ test('ManagedPatchrightRuntime runs two concurrent humanized stealth profiles wi
   const result = await watching;
   assert.deepEqual(result, { matched: true, timed_out: false, data: 'done', truncated: false });
 });
+
+test('a Linux-only headless override leaves the same Windows profile visible', async t => {
+  const { resolveWindowsProfileOptions } = await import('../browser-backend-config.mjs');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'wh-target-'));
+  t.after(() => fs.rm(dir, { recursive:true, force:true }));
+  const configFile = path.join(dir, 'browser-fast.json');
+  await fs.writeFile(configFile, JSON.stringify({
+    version:2, linux:{ browser:'patchright', profile:'dot' },
+    patchright:{ profiles:{ dot:{ linuxHeadless:true } } }
+  }));
+  const resolve = args => resolveLinuxBrowserBackend({ configFile, ...args });
+  assert.equal((await resolve({})).profile.headless, true);
+  assert.equal((await resolveWindowsProfileOptions('patchright','dot',resolve)).headless, false);
+});

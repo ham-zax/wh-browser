@@ -181,7 +181,7 @@ function resolveChrome(profileName) {
   };
 }
 
-function resolvePatchright(config, requestedProfile) {
+function resolvePatchright(config, requestedProfile, target) {
   let profileName = requestedProfile;
   if (profileName === undefined && config?.linux?.browser === 'patchright') {
     profileName = config.linux.profile;
@@ -205,9 +205,10 @@ function resolvePatchright(config, requestedProfile) {
 
   rejectUnknownKeys(
     raw,
-    new Set(['headless', 'humanize', 'humanPreset', 'channel', 'executablePath', 'locale', 'timezone', 'extensions', 'proxy', 'stealthArgs']),
+    new Set(['headless', 'linuxHeadless', 'humanize', 'humanPreset', 'channel', 'executablePath', 'locale', 'timezone', 'extensions', 'proxy', 'stealthArgs']),
     `browser-fast config patchright.profiles.${profileName}`
   );
+  const linuxHeadless = optionalBoolean(raw.linuxHeadless, 'Patchright linuxHeadless');
   const headless = optionalBoolean(raw.headless, `patchright profile ${profileName}.headless`) ?? false;
   const humanize = optionalBoolean(raw.humanize, `patchright profile ${profileName}.humanize`) ?? true;
   const humanPreset = optionalString(raw.humanPreset, `patchright profile ${profileName}.humanPreset`) ?? 'default';
@@ -223,7 +224,7 @@ function resolvePatchright(config, requestedProfile) {
   const stealthArgs = optionalBoolean(raw.stealthArgs, `patchright profile ${profileName}.stealthArgs`);
 
   const profile = {
-    headless,
+    headless: target === 'windows' ? headless : linuxHeadless ?? headless,
     humanize,
     humanPreset,
     ...(executablePath !== undefined ? { executablePath } : { channel: channel ?? 'chrome' }),
@@ -316,7 +317,7 @@ function resolveManagedCloakBrowser(config, requestedProfile) {
 
 export async function resolveWindowsProfileOptions(browser, profile, resolve = resolveLinuxBrowserBackend) {
   try {
-    const resolved = await resolve({ browser, profile });
+    const resolved = await resolve({ browser, profile, target: 'windows' });
     return resolved?.profile ?? {};
   } catch (error) {
     const missingProfile = error?.code === 'BROWSER_FAST_CONFIG_INVALID'
@@ -331,7 +332,8 @@ export async function resolveLinuxBrowserBackend({
   readFile = fs.readFile,
   lstat = fs.lstat,
   browser: requestedBrowser,
-  profile: requestedProfile
+  profile: requestedProfile,
+  target = 'linux'
 } = {}) {
   if (requestedBrowser !== undefined && !['chrome', 'patchright', 'cloakbrowser'].includes(requestedBrowser)) {
     throw configError('BROWSER_FAST_BACKEND_INVALID', 'browser backend must be chrome, patchright, or cloakbrowser');
@@ -404,7 +406,7 @@ export async function resolveLinuxBrowserBackend({
       return resolveChrome(requestedProfile);
     }
     if (browser === 'patchright') {
-      return resolvePatchright(config, requestedProfile);
+      return resolvePatchright(config, requestedProfile, target);
     }
     return resolveManagedCloakBrowser(config, requestedProfile);
   }
