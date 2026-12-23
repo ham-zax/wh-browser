@@ -46,6 +46,9 @@ Exit code 1 on tool error.
 
 Escalate only when the cheaper tier can't do it.
 
+To save memory or CPU here, a browser can also run on
+[another machine over SSH](references/targets-and-handoff.md#use-a-browser-on-another-machine).
+
 ## Shared sessions
 
 Fast CLI and Fast MCP share a per-user daemon on Linux/WSL. Use the same

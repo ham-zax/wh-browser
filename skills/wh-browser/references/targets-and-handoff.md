@@ -57,10 +57,10 @@ natively:
 
 ```bash
 # Continue a Linux profile in Windows (works even if the Linux profile is stopped)
-wh-browser handoff dot windows --backend patchright --url https://chatgpt.com/
+wh-browser handoff work windows --backend patchright --url https://example.com
 
 # Continue a Windows profile back in Linux
-wh-browser handoff dot linux --backend patchright --url https://chatgpt.com/
+wh-browser handoff work linux --backend patchright --url https://example.com
 ```
 
 Add `--close-source` to close the source window after export (done automatically
@@ -68,3 +68,23 @@ when handing off `cloakbrowser → cloakbrowser` to release the 1-session seat),
 and `--swap` if the destination OS profile is currently open in the other
 backend. After handoff, obtain fresh tab IDs on the destination target before
 acting.
+
+## Use a browser on another machine
+
+WH Browser can run on any Linux machine you reach over SSH, which moves the
+browser's memory and CPU use there. Install WH Browser on that machine, then
+run the same commands through SSH. Send JSON on stdin to avoid quoting:
+
+```bash
+ssh HOST .local/bin/wh-browser status
+echo '{"scope":"tabs"}' | ssh HOST .local/bin/wh-browser fast observe -
+```
+
+- Profiles, logins, tabs and tab IDs belong to the machine that runs the
+  browser. Keep one task on one machine, and do not open the same account's
+  profile on both.
+- Settings come from that machine's `browser-fast.json`, so its default browser
+  and profiles can differ. Check them before opening anything.
+- The window appears on that machine. For a login or human verification, use a
+  browser the user can see.
+- If another tool or skill manages a browser there, use that tool's commands.

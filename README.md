@@ -108,11 +108,11 @@ A document change interrupts a DOM wait. Check the new page before rearming.
 wh-browser profile list
 wh-browser profile add work
 wh-browser open --backend patchright work https://example.com
-wh-browser open --windows --backend patchright dot https://example.com
+wh-browser open --windows --backend patchright work https://example.com
 wh-browser swap --linux work cloakbrowser https://example.com
-wh-browser swap --windows dot cloakbrowser https://example.com
-wh-browser handoff dot windows --backend patchright --url https://example.com
-wh-browser fast observe '{"scope":"tabs","browser_target":"windows","browser_backend":"patchright","browser_profile":"dot"}'
+wh-browser swap --windows work cloakbrowser https://example.com
+wh-browser handoff work windows --backend patchright --url https://example.com
+wh-browser fast observe '{"scope":"tabs","browser_target":"windows","browser_backend":"patchright","browser_profile":"work"}'
 ```
 
 Choose an unused name when adding a profile. Linux `patchright` (default)
