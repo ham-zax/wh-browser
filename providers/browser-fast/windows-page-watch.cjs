@@ -71,17 +71,24 @@ function observeDocumentFn({ selector, state, text, extract_attr, extract_text, 
   });
 }
 
-function connectCdp(wsUrl, timeoutMs = 5000) {
+function connectCdp(wsUrl, timeoutMs = 5000, signal) {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     let seq = 0;
     const pending = new Map();
     const listeners = new Set();
     let closed = false;
     const ws = new WebSocket(wsUrl);
+    const abort = () => {
+      clearTimeout(openTimer);
+      ws.close();
+      reject(signal.reason);
+    };
     const openTimer = setTimeout(() => {
       try { ws.close(); } catch {}
       reject(new Error('CDP connect timeout'));
     }, timeoutMs);
+    signal?.addEventListener('abort', abort, { once: true });
 
     const rejectAll = err => {
       for (const p of pending.values()) p.reject(err);
@@ -90,6 +97,7 @@ function connectCdp(wsUrl, timeoutMs = 5000) {
 
     ws.addEventListener('open', () => {
       clearTimeout(openTimer);
+      signal?.removeEventListener('abort', abort);
       resolve({
         send(method, params = {}, callTimeout = 10000) {
           if (closed) return Promise.reject(new Error('tab closed or crashed'));
@@ -141,10 +149,15 @@ function connectCdp(wsUrl, timeoutMs = 5000) {
     });
     ws.addEventListener('close', () => {
       closed = true;
-      rejectAll(new Error('tab closed or crashed'));
+      clearTimeout(openTimer);
+      signal?.removeEventListener('abort', abort);
+      const error = new Error('tab closed or crashed');
+      reject(error);
+      rejectAll(error);
     });
     ws.addEventListener('error', () => {
       clearTimeout(openTimer);
+      signal?.removeEventListener('abort', abort);
       reject(new Error('CDP websocket error'));
     });
   });
@@ -157,15 +170,14 @@ async function listPages(browserUrl) {
   return list.filter(t => t.type === 'page');
 }
 
-async function runInventory(browserUrl) {
-  const pages = await listPages(browserUrl);
+async function runInventory(pages, signal) {
   const tabs = await Promise.all(pages.map(async target => {
     let active = false;
     let title = target.title || '';
     if (target.webSocketDebuggerUrl) {
       let cdp;
       try {
-        cdp = await connectCdp(target.webSocketDebuggerUrl, 500);
+        cdp = await connectCdp(target.webSocketDebuggerUrl, 500, signal);
         const ev = await cdp.send('Runtime.evaluate', {
           expression: '({ active: document.hasFocus(), title: document.title })',
           returnByValue: true
@@ -182,11 +194,11 @@ async function runInventory(browserUrl) {
     }
     return { targetId: target.id, active, title, url: target.url || '' };
   }));
+  signal?.throwIfAborted();
   return { tabs };
 }
 
-async function runReadPage(browserUrl, tab, options) {
-  const pages = await listPages(browserUrl);
+async function runReadPage(pages, tab, options, signal) {
   const target = pages.find(p => p.id === tab);
   if (!target?.webSocketDebuggerUrl) {
     const err = new Error('no matching live page in the selected browser');
@@ -194,7 +206,8 @@ async function runReadPage(browserUrl, tab, options) {
     throw err;
   }
 
-  const cdp = await connectCdp(target.webSocketDebuggerUrl, 5000);
+  const timeoutMs = options?.timeout_ms ?? 5000;
+  const cdp = await connectCdp(target.webSocketDebuggerUrl, Math.min(timeoutMs, 5000), signal);
   const key = 'watch_' + randomUUID();
   let contextId = null;
   let timer = null;
@@ -211,23 +224,24 @@ async function runReadPage(browserUrl, tab, options) {
   };
 
   const onSignal = () => {
-    fail(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+    fail(signal?.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' }));
   };
-  process.once('SIGTERM', onSignal);
-  process.once('SIGINT', onSignal);
-  process.stdin.resume();
-  process.stdin.once('end', onSignal);
+  if (signal) {
+    signal.addEventListener('abort', onSignal, { once: true });
+  } else {
+    process.once('SIGTERM', onSignal);
+    process.once('SIGINT', onSignal);
+    process.stdin.resume();
+    process.stdin.once('end', onSignal);
+  }
 
   let mainFrameId = null;
   let offEvent = () => {};
   let offClose = () => {};
 
   try {
+    signal?.throwIfAborted();
     offClose = cdp.onClose(() => fail(new Error('tab closed or crashed')));
-    await cdp.send('Page.enable', {}, 5000);
-    const { frameTree } = await cdp.send('Page.getFrameTree', {}, 5000);
-    mainFrameId = frameTree.frame.id;
-
     offEvent = cdp.onEvent((method, params) => {
       if (method === 'Page.frameNavigated' && params.frame?.id === mainFrameId) {
         if (!options?.url) {
@@ -238,13 +252,15 @@ async function runReadPage(browserUrl, tab, options) {
       }
     });
 
-    const timeoutMs = options?.timeout_ms ?? 5000;
     timer = setTimeout(() => {
       if (options) complete({ matched: false, timed_out: true });
       else fail(new Error('health probe timed out'));
     }, timeoutMs);
 
     const run = async () => {
+      await cdp.send('Page.enable', {}, 5000);
+      const { frameTree } = await cdp.send('Page.getFrameTree', {}, 5000);
+      mainFrameId = frameTree.frame.id;
       if (options?.url) {
         if (typeof frameTree.frame.url === 'string' && frameTree.frame.url.includes(options.url)) {
           return { matched: true, timed_out: false };
@@ -283,9 +299,13 @@ async function runReadPage(browserUrl, tab, options) {
     clearTimeout(timer);
     offEvent();
     offClose();
-    process.off('SIGTERM', onSignal);
-    process.off('SIGINT', onSignal);
-    process.stdin.off('end', onSignal);
+    if (signal) {
+      signal.removeEventListener('abort', onSignal);
+    } else {
+      process.off('SIGTERM', onSignal);
+      process.off('SIGINT', onSignal);
+      process.stdin.off('end', onSignal);
+    }
     await cleanupRemote();
     cdp.close();
   }
@@ -367,10 +387,14 @@ async function probe(mode, browserUrl, payload) {
   if (!browserUrl || !/^http:\/\/127\.0\.0\.1:\d+$/.test(browserUrl)) {
     throw new Error('browserUrl must be a loopback http://127.0.0.1:<port> URL');
   }
-  if (mode === 'inventory') return await runInventory(browserUrl);
-  if (mode === 'health') return await runReadPage(browserUrl, payload.tab, undefined);
-  if (mode === 'watch') return await runReadPage(browserUrl, payload.tab, payload.options);
   if (mode === 'eval') return await runEval(browserUrl, payload.tab, payload.expression);
+  return readOnlyProbe(mode, await listPages(browserUrl), payload);
+}
+
+function readOnlyProbe(mode, pages, payload, signal) {
+  if (mode === 'inventory') return runInventory(pages, signal);
+  if (mode === 'health') return runReadPage(pages, payload.tab, undefined, signal);
+  if (mode === 'watch') return runReadPage(pages, payload.tab, payload.options, signal);
   throw new Error(`unknown probe mode: ${mode}`);
 }
 
@@ -398,9 +422,12 @@ async function serve(browserUrl) {
   }
 }
 
-if (process.argv[5] === '--pipe') {
-  serve(process.argv[3]).catch(() => process.exit(1));
-} else {
-  main().then(result => ({ ok: true, result }), failure)
-    .then(reply => process.stdout.write(JSON.stringify(reply), () => process.exit(0)));
+module.exports = { readOnlyProbe };
+if (require.main === module) {
+  if (process.argv[5] === '--pipe') {
+    serve(process.argv[3]).catch(() => process.exit(1));
+  } else {
+    main().then(result => ({ ok: true, result }), failure)
+      .then(reply => process.stdout.write(JSON.stringify(reply), () => process.exit(0)));
+  }
 }

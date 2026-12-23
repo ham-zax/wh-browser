@@ -111,12 +111,17 @@ function observeDocument({ selector, state, text, extract_attr, extract_text, ma
   });
 }
 
+const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+
 export async function readPage(page, options, signal) {
   signal?.throwIfAborted();
   if (page.isClosed()) throw new Error('tab closed');
-  const session = await page.context().newCDPSession(page);
   const key = 'watch_' + randomUUID();
-  let contextId, timer, complete, fail;
+  // The deadline, abort and close listeners are installed BEFORE attaching a
+  // CDP session to this one selected page, so a hung renderer bounds the
+  // attach itself (health: 5s, watch: the caller's timeout) instead of
+  // hanging the probe forever. Each send is additionally bounded.
+  let session, contextId, timer, complete, fail, sessionPromise, attachAbandoned = false;
   const stopped = new Promise((resolve, reject) => { complete = resolve; fail = reject; });
   const abort = () => fail(signal.reason);
   const close = () => fail(new Error('tab closed or crashed'));
@@ -130,14 +135,16 @@ export async function readPage(page, options, signal) {
       navigate(page.mainFrame());
       return stopped;
     }
-    const { frameTree } = await session.send('Page.getFrameTree');
+    const { frameTree } = await session.send('Page.getFrameTree', {}, { timeout: 5000 });
     ({ executionContextId: contextId } = await session.send('Page.createIsolatedWorld', {
       frameId: frameTree.frame.id, worldName: 'wh-browser-read'
-    }));
+    }, { timeout: 5000 }));
     const expression = options
       ? '(' + observeDocument + ')(' + JSON.stringify(options) + ',' + JSON.stringify(key) + ')'
       : '(' + health + ')()';
-    const response = await session.send('Runtime.evaluate', { contextId, expression, awaitPromise: true, returnByValue: true });
+    const response = await session.send('Runtime.evaluate', {
+      contextId, expression, awaitPromise: true, returnByValue: true
+    }, { timeout: (options?.timeout_ms ?? 5000) + 2000 });
     if (response.exceptionDetails) {
       if (response.exceptionDetails.exception?.description?.includes('querySelector')) {
         throw Object.assign(new Error('invalid CSS selector'), { code: 'INVALID_ARGUMENT' });
@@ -154,6 +161,17 @@ export async function readPage(page, options, signal) {
     page.on('framenavigated', navigate);
     timer = setTimeout(() => options ? complete({ matched: false, timed_out: true }) : fail(new Error('health probe timed out')),
       options?.timeout_ms ?? 5000);
+    sessionPromise = page.context().newCDPSession(page);
+    const creation = await Promise.race([
+      sessionPromise.then(value => ({ session: value }), error => ({ error })),
+      stopped.then(value => ({ value }), error => ({ error }))
+    ]);
+    if (!('session' in creation)) {
+      attachAbandoned = true;
+      if ('value' in creation) return creation.value;
+      throw creation.error;
+    }
+    session = creation.session;
     return await Promise.race([stopped, run()]);
   } catch (error) {
     // The protocol can invalidate the world before Playwright emits navigation.
@@ -167,11 +185,18 @@ export async function readPage(page, options, signal) {
     page.off('close', close);
     page.off('crash', close);
     page.off('framenavigated', navigate);
-    if (contextId && options) {
-      await session.send('Runtime.evaluate', {
-        contextId, expression: 'globalThis[' + JSON.stringify(key) + ']?.()', timeout: 500
-      }).catch(() => {});
+    if (attachAbandoned && sessionPromise) {
+      // The caller has its bounded result; detach the late session in the
+      // background instead of letting it leak or re-block this probe.
+      sessionPromise.then(late => late.detach().catch(() => {}), () => {});
     }
-    await session.detach().catch(() => {});
+    if (session && contextId && options) {
+      await session.send('Runtime.evaluate', {
+        contextId, expression: 'globalThis[' + JSON.stringify(key) + ']?.()'
+      }, { timeout: 500 }).catch(() => {});
+    }
+    if (session) {
+      await Promise.race([session.detach().catch(() => {}), delay(500)]);
+    }
   }
 }

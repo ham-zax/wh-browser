@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
+import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
@@ -9,6 +10,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
+import { readPage } from '../page-watch.mjs';
 import { AgentBrowserRunner, FastBrowser } from '../server.mjs';
 import { ManagedCloakBrowserRuntime } from '../cloakbrowser-runtime.mjs';
 
@@ -189,6 +191,45 @@ test('isolated Chromium page probes and concurrent waits', { skip: !executablePa
     assert.deepEqual(context.pages(),[page]);
   });
 
+  await t.test('a frozen external renderer does not hide a healthy sibling', async () => {
+    const [port] = (await readFile(join(home,'DevToolsActivePort'),'utf8')).trim().split('\n');
+    await page.setContent('<title>Healthy sibling</title><main>Composer</main>');
+    const frozen = await context.newPage();
+    await frozen.goto('data:text/html,<title>Frozen sibling</title>');
+    const pages = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const target = pages.find(item => item.title === 'Frozen sibling');
+    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    const client = new FastBrowser({
+      runner: new AgentBrowserRunner({ linuxBackendResolve: async () => ({ browser: 'patchright', cdp: port }) }),
+      defaultTarget: 'linux'
+    });
+    try {
+      await once(socket, 'open');
+      socket.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: {
+        expression: 'setTimeout(() => { const end = performance.now() + 6500; while (performance.now() < end) {} }, 0)'
+      } }));
+      await once(socket, 'message');
+      await delay(100);
+      const list = await client.observe({ scope: 'tabs' });
+      assert.deepEqual(new Set(list.tabs.map(item => item.tab_id)), new Set([tab, target.id]));
+      const stale = '00000000000000000000000000000001';
+      await assert.rejects(client.inspect({ tab: stale, kind: 'health' }), { code: 'BROWSER_FAST_TAB_NOT_FOUND' });
+      await assert.rejects(client.observe({ tab: stale }), { code: 'BROWSER_FAST_TAB_NOT_FOUND' });
+      const rejected = await client.execute({ tab: stale, actions: [{ op: 'press', key: 'Enter' }] });
+      assert.equal(rejected.outcome, 'failed');
+      assert.match(rejected.context_error, /is no longer open/);
+      assert.deepEqual(rejected.steps, [{ index: 0, op: 'press', status: 'not_run' }]);
+      assert.equal((await client.inspect({ tab, kind: 'health' })).result.ready, true);
+      assert.deepEqual(await client.watch({ tab: target.id, selector: 'body', timeout_ms: 200 }), {
+        tab: target.id, matched: false, timed_out: true
+      });
+    } finally {
+      socket.close();
+      await client.close();
+      await frozen.close();
+    }
+  });
+
   await t.test('URL waits follow navigation, DOM waits fail on document change and tab close',async () => {
     const url=watch({url:'changed'});
     const dom=assert.rejects(watch({text:'never'}),/document|context/i);
@@ -206,4 +247,29 @@ test('isolated Chromium page probes and concurrent waits', { skip: !executablePa
     assert.equal(page.listenerCount('close'), 0);
     assert.deepEqual(counts().slice(1), baseline.slice(1));
   });
+});
+
+test('readPage bounds a hung CDP attach for the selected tab', { timeout: 5000 }, async () => {
+  const listeners = new Map();
+  const hungPage = {
+    isClosed: () => false,
+    url: () => 'https://chat.example/c/abc123',
+    mainFrame: () => ({}),
+    on(event, fn) { listeners.set(event, fn); },
+    off(event) { listeners.delete(event); },
+    context: () => ({ newCDPSession: () => new Promise(() => {}) })
+  };
+  // Watch: bounded by the caller's timeout, reported as a timed-out wait.
+  assert.deepEqual(
+    await readPage(hungPage, { selector: 'main', state: 'attached', timeout_ms: 100 }),
+    { matched: false, timed_out: true }
+  );
+  assert.deepEqual([...listeners.keys()], []);
+  // Health: bounded by the caller's abort signal while attach is pending,
+  // instead of hanging past the probe deadline.
+  await assert.rejects(
+    readPage(hungPage, undefined, AbortSignal.timeout(100)),
+    error => error?.name === 'TimeoutError' || /timed out|abort/i.test(error?.message ?? '')
+  );
+  assert.deepEqual([...listeners.keys()], []);
 });

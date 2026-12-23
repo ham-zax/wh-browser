@@ -23,8 +23,16 @@ import { ManagedCloakBrowserRuntime } from './cloakbrowser-runtime.mjs';
 import { ManagedPatchrightRuntime } from './patchright-runtime.mjs';
 import { resolveBrowserMemory } from './browser-memory.mjs';
 import { readPage, watchOptions, watchSchema } from './page-watch.mjs';
-import { loopbackUrl, readTargetInfo } from './target-info.mjs';
+import {
+  correlatePagesWithTargets,
+  findPageByTargetId,
+  findPageForBrowserTarget,
+  loopbackUrl,
+  readBrowserLevelTargets,
+  readTargetInfo
+} from './target-info.mjs';
 import { readExternalCdpPages, ownedBootstrapPage, closeExternalOwnedPage } from './external-pinned-session.mjs';
+import targetProbe from './windows-page-watch.cjs';
 
 export const AGENT_BROWSER_VERSION = '0.45.0';
 export const DEFAULT_SESSION_PREFIX = 'mcp-browser-fast';
@@ -913,6 +921,9 @@ export class AgentBrowserRunner {
     if (previous) return previous;
     const initialization = (async () => {
       const before = await readExternalCdpPages(selected.cdp);
+      if (!before.pages.has(sessionTab)) {
+        throw fastError('BROWSER_FAST_TAB_NOT_FOUND', `tab ${sessionTab} is no longer open in the selected browser`);
+      }
       const first = await this.linuxAgentBatch({ ...selected, session }, [['tab', 'list']], { bail: true });
       const listing = first.items?.[0];
       if (listing?.success !== true) throw fastError('BROWSER_FAST_PIN_INIT_FAILED', listing?.error || 'initial tab listing failed');
@@ -1085,8 +1096,18 @@ export class AgentBrowserRunner {
 
   // Only borrow a provider-owned live endpoint. Never ensure a browser,
   // select a tab or allocate a pinned session for discovery or a watch.
+  async linuxReadOnlyProbe({ browserBackend, browserProfile }, mode, payload, signal) {
+    const selected = await this.linuxBackendResolve({ browser: browserBackend, profile: browserProfile });
+    if (selected.managed || !selected.cdp) return null;
+    signal?.throwIfAborted();
+    const { targets } = await readExternalCdpPages(selected.cdp);
+    return targetProbe.readOnlyProbe(mode, targets, payload, signal ?? new AbortController().signal);
+  }
+
   async withPages(target, { browserBackend, browserProfile }, tab, read) {
+    const TARGET_IDENTIFY_TIMEOUT_MS = 3000;
     let endpoint;
+    let browserTargets = null;
     if (target === 'windows') {
       const entry = this.windowsEndpoints.get(JSON.stringify([browserBackend, browserProfile]));
       endpoint = typeof entry === 'string' ? entry : entry?.wsEndpoint;
@@ -1114,18 +1135,80 @@ export class AgentBrowserRunner {
       }
     }
     if (!endpoint) return read([]);
+    if (!browserTargets) {
+      // Browser-level identity from the same endpoint, without attaching to
+      // any renderer. Failure leaves the bounded fallback below in charge.
+      try {
+        const wsUrl = loopbackUrl(endpoint, ['ws:', 'wss:']);
+        browserTargets = await readBrowserLevelTargets(`http://${wsUrl.host}`);
+      } catch {
+        browserTargets = null;
+      }
+    }
+    // A tab absent from the browser-level inventory is stale; fail without
+    // connecting or attaching to any other tab's renderer.
+    if (tab && browserTargets && !browserTargets.some(item => item.targetId === tab)) return read([]);
     const url = loopbackUrl(endpoint, ['ws:', 'wss:']);
     const { chromium } = await import('playwright-core');
     const connection = await chromium.connectOverCDP(url.href, { noDefaults: true, timeout: 5000 });
     try {
-      const pages = [];
+      const pageContexts = new Map();
+      const allPages = [];
       for (const context of connection.contexts()) {
         for (const page of context.pages()) {
-          const targetId = await this.cloakbrowserRuntime.targetIdForPage({ context }, page);
-          if (!tab || targetId === tab) pages.push({ targetId, page });
+          pageContexts.set(page, context);
+          allPages.push(page);
         }
       }
-      return await read(pages);
+      const identifyPage = page => this.cloakbrowserRuntime.targetIdForPage({ context: pageContexts.get(page) }, page);
+      if (browserTargets) {
+        if (tab) {
+          const hit = browserTargets.find(item => item.targetId === tab);
+          const { page, timedOut } = await findPageForBrowserTarget(
+            allPages, hit, identifyPage, { timeoutMs: TARGET_IDENTIFY_TIMEOUT_MS }
+          );
+          if (!page && timedOut) {
+            throw fastError(
+              'BROWSER_FAST_TARGET_TIMEOUT',
+              `tab ${tab} exists but could not be identified within ${TARGET_IDENTIFY_TIMEOUT_MS}ms`
+            );
+          }
+          return await read(page ? [{ targetId: tab, page }] : []);
+        }
+        const correlated = correlatePagesWithTargets(browserTargets, allPages);
+        return await read(browserTargets.map(item => ({
+          targetId: item.targetId, url: item.url, title: item.title, page: correlated.get(item.targetId)
+        })));
+      }
+      // Fallback without a browser-level snapshot: identify pages in parallel
+      // and bounded, never serially, so one hung peer cannot suppress the rest.
+      if (tab) {
+        const { page, timedOut } = await findPageByTargetId(allPages, tab, identifyPage, {
+          timeoutMs: TARGET_IDENTIFY_TIMEOUT_MS
+        });
+        if (!page && timedOut) {
+          throw fastError(
+            'BROWSER_FAST_TARGET_TIMEOUT',
+            `tab ${tab} could not be identified within ${TARGET_IDENTIFY_TIMEOUT_MS}ms`
+          );
+        }
+        return await read(page ? [{ targetId: tab, page }] : []);
+      }
+      const identified = await Promise.all(allPages.map(async page => {
+        let timer;
+        try {
+          const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('target identification timed out')), TARGET_IDENTIFY_TIMEOUT_MS);
+          });
+          const targetId = await Promise.race([identifyPage(page), timeout]);
+          return { targetId, page };
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      }));
+      return await read(identified.filter(Boolean));
     } finally {
       // close() on a connectOverCDP client disconnects only this client.
       await connection.close();
@@ -1336,15 +1419,25 @@ function formatBinding(binding) {
 
 // A dialog or a navigating frame can stall renderer calls. Preserve the
 // target ID and cached URL even when that page cannot report focus or title.
-async function inventoryItem({ targetId, page }) {
-  const fallback = { targetId, url: page.url(), title: '', active: false };
+// Entries may carry browser-level identity (targetId/url/title) with no page
+// object at all when correlation is ambiguous; identity then comes from the
+// browser inventory alone and no renderer probe is attempted for that tab.
+async function inventoryItem(entry) {
+  const targetId = entry.targetId ?? entry.tabId;
+  const page = entry.page;
+  let url = entry.url;
+  if (url === undefined && page) {
+    try { url = page.url(); } catch { url = ''; }
+  }
+  const fallback = { targetId, url: url ?? '', title: entry.title ?? '', active: entry.active === true };
+  if (!page || typeof page.title !== 'function' || typeof page.evaluate !== 'function') return fallback;
   let timer;
   try {
     const [title, active] = await Promise.race([
       Promise.all([page.title(), page.evaluate(() => document.hasFocus())]),
-      new Promise(resolve => { timer = setTimeout(() => resolve(['', false]), 300); })
+      new Promise(resolve => { timer = setTimeout(() => resolve([null, false]), 300); })
     ]);
-    return { ...fallback, title, active };
+    return { ...fallback, title: entry.title ?? title ?? '', active };
   } catch {
     return fallback;
   } finally {
@@ -1445,13 +1538,17 @@ export class FastBrowser {
     };
   }
 
+  probeReadOnly(target, selection, mode, payload, signal) {
+    return target === 'windows'
+      ? this.runner.windowsReadOnlyProbe?.(selection, mode, payload, signal)
+      : this.runner.linuxReadOnlyProbe?.(selection, mode, payload, signal);
+  }
+
   async inventory(target, selection, includeUrls) {
     const supported = typeof this.runner.withPages === 'function';
     let items;
-    if (target === 'windows' && typeof this.runner.windowsReadOnlyProbe === 'function') {
-      const probed = await this.runner.windowsReadOnlyProbe(selection, 'inventory', {});
-      if (probed !== null) items = probed.tabs;
-    }
+    const probed = await this.probeReadOnly(target, selection, 'inventory', {});
+    if (probed) items = probed.tabs;
     if (items === undefined) {
       if (supported) {
         items = await this.runner.withPages(target, selection, undefined,
@@ -1478,25 +1575,11 @@ export class FastBrowser {
   async readOnlyTab(target, selection, tab, options, signal) {
     if (!this.runner.withPages) throw fastError('BROWSER_FAST_UNSUPPORTED', 'this runner does not support page probes');
     signal?.throwIfAborted();
-    if (target === 'windows' && typeof this.runner.windowsReadOnlyProbe === 'function') {
-      try {
-        const mode = options ? 'watch' : 'health';
-        const probed = await this.runner.windowsReadOnlyProbe(
-          selection,
-          mode,
-          options ? { tab, options } : { tab },
-          signal
-        );
-        if (probed !== null) return probed;
-      } catch (error) {
-        if (error.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
-          this.tabBindings.evict(tab);
-        }
-        throw error;
-      }
-    }
     let page;
     try {
+      const mode = options ? 'watch' : 'health';
+      const probed = await this.probeReadOnly(target, selection, mode, options ? { tab, options } : { tab }, signal);
+      if (probed) return probed;
       return await this.runner.withPages(target, selection, tab, async pages => {
         page = pages.find(item => item.targetId === tab)?.page;
         if (!page) throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'no matching live page in the selected browser');

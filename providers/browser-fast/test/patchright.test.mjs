@@ -11,6 +11,7 @@ import {
 } from '../patchright-runtime.mjs';
 import { readPage } from '../page-watch.mjs';
 import { AgentBrowserRunner, FastBrowser } from '../server.mjs';
+import { findPageForBrowserTarget } from '../target-info.mjs';
 import { ensureWindowsChrome } from '../../browser/windows-chrome-runtime.mjs';
 
 test('resolveLinuxBrowserBackend defaults patchright to stealth + humanized profiles with overrides', async () => {
@@ -357,4 +358,163 @@ test('virtual display selects the Linux Chrome wrapper only for headed profiles'
   assert.equal(windows.executablePath, undefined);
   await save({ linuxHeadless:true });
   await assert.rejects(async () => resolve({}), /headed Google Chrome/);
+});
+
+test('managed Patchright inventory and lookup survive a frozen peer tab', async () => {
+  const CONVO_URL = 'https://chat.example/c/abc123';
+  const pending = () => new Promise(() => {});
+  const attaches = [];
+  const readSession = {
+    async send(method) {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'frame-1' } } };
+      if (method === 'Page.createIsolatedWorld') return { executionContextId: 7 };
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { url: CONVO_URL, title: 'Chat', authGate: null, ready: true } } };
+      }
+      throw new Error(`unexpected read probe: ${method}`);
+    },
+    async detach() {}
+  };
+  const frozenPage = {
+    label: 'frozen', url: () => CONVO_URL, title: pending, evaluate: pending,
+    isClosed: () => false, on() {}, off() {}, mainFrame: () => ({}),
+    context: () => ({ newCDPSession: async () => ({ send: pending, detach: async () => {} }) })
+  };
+  const healthyPage = {
+    label: 'healthy', url: () => CONVO_URL, title: async () => 'Chat', evaluate: async () => true,
+    isClosed: () => false, on() {}, off() {}, mainFrame: () => ({}),
+    context: () => ({ newCDPSession: async () => readSession })
+  };
+  const otherPage = {
+    label: 'other', url: () => 'https://example.com/other', title: async () => 'Other',
+    evaluate: async () => false, isClosed: () => false, on() {}, off() {}, mainFrame: () => ({}),
+    context: () => ({ newCDPSession: async () => readSession })
+  };
+  const context = {
+    browser: () => ({ isConnected: () => true }),
+    pages: () => [frozenPage, healthyPage, otherPage],
+    async newCDPSession(page) {
+      attaches.push(page.label);
+      if (page === frozenPage) return { send: pending, detach: async () => {} };
+      const ids = new Map([[healthyPage, 'HEALTHY'], [otherPage, 'OTHER']]);
+      return {
+        send: async method => {
+          assert.equal(method, 'Target.getTargetInfo');
+          return { targetInfo: { targetId: ids.get(page) } };
+        },
+        detach: async () => {}
+      };
+    }
+  };
+  // Browser-level order deliberately differs from Playwright page order, and
+  // the healthy/frozen siblings share one URL: identity must not come from
+  // position or URL alone for the duplicates.
+  const browserList = [
+    { id: 'OTHER', type: 'page', url: 'https://example.com/other', title: 'Other' },
+    { id: 'HEALTHY', type: 'page', url: CONVO_URL, title: 'Chat' },
+    { id: 'FROZEN', type: 'page', url: CONVO_URL, title: 'Chat' },
+    { id: 'worker-1', type: 'service_worker', url: '', title: '' }
+  ];
+  const fetchImpl = async url => {
+    assert.equal(new URL(url).pathname, '/json/list');
+    return { ok: true, json: async () => browserList };
+  };
+  const runtime = new ManagedPatchrightRuntime({
+    fetchImpl, targetInventoryTimeoutMs: 80, targetAttachTimeoutMs: 80,
+    launch: async () => assert.fail('must not launch')
+  });
+  runtime.runtimes.set('dot3', {
+    key: 'dot3', profileName: 'dot3', context, browserUrl: 'http://127.0.0.1:9222', port: 9222
+  });
+
+  // Inventory is browser-level: the frozen tab is listed, never probed, and
+  // no renderer attach happens for any tab.
+  const listed = await runtime.listTargets('dot3');
+  assert.deepEqual(listed.map(item => item.targetId), ['OTHER', 'HEALTHY', 'FROZEN']);
+  assert.deepEqual(listed.map(item => item.title), ['Other', 'Chat', 'Chat']);
+  assert.equal(listed[0].page, otherPage);
+  assert.equal(listed[1].page, undefined);
+  assert.equal(listed[2].page, undefined);
+  assert.deepEqual(attaches, []);
+
+  // A stale saved target fails specifically, with zero renderer attaches.
+  await assert.rejects(runtime.pageForTarget('dot3', 'STALE-SAVED'), { code: 'PATCHRIGHT_TARGET_NOT_FOUND' });
+  assert.deepEqual(attaches, []);
+
+  // A unique URL still requires an ID check.
+  assert.equal(await runtime.pageForTarget('dot3', 'OTHER'), otherPage);
+  assert.deepEqual(attaches, ['other']);
+  attaches.length = 0;
+
+  // A duplicate-URL healthy sibling resolves by verifying only its URL
+  // candidates in parallel; the unrelated OTHER page is never attached to.
+  assert.equal(await runtime.pageForTarget('dot3', 'HEALTHY'), healthyPage);
+  assert.deepEqual([...attaches].sort(), ['frozen', 'healthy']);
+  attaches.length = 0;
+
+  // Selecting the frozen duplicate itself times out specifically (bounded),
+  // instead of hanging or being misreported as stale.
+  await assert.rejects(runtime.pageForTarget('dot3', 'FROZEN'), { code: 'PATCHRIGHT_TARGET_TIMEOUT' });
+  assert.deepEqual([...attaches].sort(), ['frozen', 'healthy']);
+
+  // Fallback without a browser-level endpoint: parallel bounded
+  // identification still returns healthy peers and omits the frozen page.
+  const fallback = new ManagedPatchrightRuntime({
+    fetchImpl, targetInventoryTimeoutMs: 80, targetAttachTimeoutMs: 80,
+    launch: async () => assert.fail('must not launch')
+  });
+  fallback.runtimes.set('dot3', { key: 'dot3', profileName: 'dot3', context });
+  const fallbackListed = await fallback.listTargets('dot3');
+  assert.deepEqual(fallbackListed.map(item => item.targetId).sort(), ['HEALTHY', 'OTHER']);
+  assert.equal(await fallback.pageForTarget('dot3', 'HEALTHY'), healthyPage);
+
+  // Server level: scope=tabs inventory and a fresh-target health probe both
+  // succeed under the frozen peer; the stale saved ID fails as tab-not-found.
+  const runner = new AgentBrowserRunner({
+    patchrightRuntime: runtime,
+    linuxBackendResolve: async () => ({
+      browser: 'patchright', managed: true, profileName: 'dot3', profile: {}, session: 'test-session'
+    })
+  });
+  const browser = new FastBrowser({ runner, defaultTarget: 'linux' });
+  const inventory = await browser.observe({
+    browser_target: 'linux', browser_backend: 'patchright', browser_profile: 'dot3', scope: 'tabs'
+  });
+  assert.deepEqual(inventory.tabs.map(item => item.tab_id), ['OTHER', 'HEALTHY', 'FROZEN']);
+  assert.deepEqual(inventory.tabs.map(item => item.title), ['Other', 'Chat', 'Chat']);
+  assert.equal(inventory.tabs[0].url, 'https://example.com/other');
+
+  const health = await browser.inspect({
+    browser_target: 'linux', browser_backend: 'patchright', browser_profile: 'dot3',
+    tab: 'HEALTHY', kind: 'health'
+  });
+  assert.equal(health.result.ready, true);
+  assert.equal(health.result.title, 'Chat');
+
+  browser.tabBindings.bind('STALE-SAVED', { target: 'linux', browserBackend: 'patchright', browserProfile: 'dot3' });
+  await assert.rejects(
+    browser.inspect({
+      browser_target: 'linux', browser_backend: 'patchright', browser_profile: 'dot3',
+      tab: 'STALE-SAVED', kind: 'health'
+    }),
+    { code: 'BROWSER_FAST_TAB_NOT_FOUND' }
+  );
+  assert.equal(browser.tabBindings.get('STALE-SAVED'), undefined);
+  await browser.close();
+});
+
+test('a cached URL cannot select the wrong tab after navigation', async () => {
+  const target = { targetId: 'original', url: 'https://example.com/chat' };
+  const original = { id: 'original', url: () => 'https://example.com/elsewhere' };
+  const other = { id: 'other', url: () => target.url };
+  const inspected = [];
+  const identify = async page => {
+    inspected.push(page.id);
+    return page.id;
+  };
+  assert.deepEqual(
+    await findPageForBrowserTarget([original, other], target, identify),
+    { page: original, timedOut: false }
+  );
+  assert.deepEqual(inspected, ['other', 'original']);
 });

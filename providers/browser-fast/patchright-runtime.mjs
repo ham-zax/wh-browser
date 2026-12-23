@@ -13,8 +13,16 @@ import {
   removeSessionMarker,
   writeSessionMarker
 } from './profile-session.mjs';
+import {
+  correlatePagesWithTargets,
+  findPageByTargetId,
+  findPageForBrowserTarget,
+  readBrowserLevelTargets
+} from './target-info.mjs';
 
 const STARTUP_TIMEOUT_MS = 30000;
+const TARGET_INVENTORY_TIMEOUT_MS = 3000;
+const TARGET_ATTACH_TIMEOUT_MS = 3000;
 export const DEFAULT_PATCHRIGHT_STATE_ROOT = DEFAULT_CLOAKBROWSER_STATE_ROOT;
 export { LEGACY_PATCHRIGHT_STATE_ROOT } from './profile-session.mjs';
 
@@ -111,11 +119,17 @@ export class ManagedPatchrightRuntime {
   constructor({
     stateRoot = DEFAULT_PATCHRIGHT_STATE_ROOT,
     launch = (userDataDir, options) => chromium.launchPersistentContext(userDataDir, options),
-    humanizeContext = defaultHumanizeContext
+    humanizeContext = defaultHumanizeContext,
+    fetchImpl = fetch,
+    targetInventoryTimeoutMs = TARGET_INVENTORY_TIMEOUT_MS,
+    targetAttachTimeoutMs = TARGET_ATTACH_TIMEOUT_MS
   } = {}) {
     this.stateRoot = stateRoot;
     this.launch = launch;
     this.humanizeContext = humanizeContext;
+    this.fetchImpl = fetchImpl;
+    this.targetInventoryTimeoutMs = targetInventoryTimeoutMs;
+    this.targetAttachTimeoutMs = targetAttachTimeoutMs;
     this.runtimes = new Map();
     this.launches = new Map();
     this.closed = false;
@@ -234,28 +248,78 @@ export class ManagedPatchrightRuntime {
     }
   }
 
-  async targetIdForPage(runtime, page) {
-    const session = await runtime.context.newCDPSession(page);
+  // Bounded browser-level inventory (/json/list). Returns null when the
+  // runtime has no HTTP endpoint or the read fails, so callers can fall back
+  // to bounded parallel identification instead of failing outright.
+  async browserLevelTargets(runtime) {
+    if (!runtime?.browserUrl) return null;
     try {
-      const info = await session.send('Target.getTargetInfo');
-      const targetId = info?.targetInfo?.targetId;
-      if (typeof targetId !== 'string' || targetId.length === 0) {
-        throw runtimeError('PATCHRIGHT_TARGET_INVALID', 'Patchright page did not expose a CDP target id');
+      return await readBrowserLevelTargets(runtime.browserUrl, {
+        fetchImpl: this.fetchImpl,
+        timeoutMs: this.targetInventoryTimeoutMs
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async targetIdForPage(runtime, page) {
+    const operation = (async () => {
+      const session = await runtime.context.newCDPSession(page);
+      try {
+        const info = await session.send('Target.getTargetInfo', {}, { timeout: this.targetAttachTimeoutMs });
+        const targetId = info?.targetInfo?.targetId;
+        if (typeof targetId !== 'string' || targetId.length === 0) {
+          throw runtimeError('PATCHRIGHT_TARGET_INVALID', 'Patchright page did not expose a CDP target id');
+        }
+        return targetId;
+      } finally {
+        await session.detach().catch(() => {});
       }
-      return targetId;
+    })();
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(runtimeError(
+        'PATCHRIGHT_TARGET_TIMEOUT',
+        `Patchright target lookup timed out after ${this.targetAttachTimeoutMs}ms`
+      )), this.targetAttachTimeoutMs);
+    });
+    try {
+      return await Promise.race([operation, timeout]);
     } finally {
-      await session.detach().catch(() => {});
+      clearTimeout(timer);
     }
   }
 
   async listTargets(profileName) {
     const runtime = this.runtimes.get(profileName);
     if (!runtimeHealthy(runtime)) throw runtimeError('PATCHRIGHT_RUNTIME_UNAVAILABLE', `managed Patchright profile ${profileName} is not active`);
-    const targets = [];
-    for (const page of runtime.context.pages()) {
-      targets.push({ targetId: await this.targetIdForPage(runtime, page), url: pageUrl(page), page });
+    const pages = runtime.context.pages();
+    const browserTargets = await this.browserLevelTargets(runtime);
+    if (browserTargets) {
+      // Durable id/url/title come from the browser, never from a renderer.
+      // A hung peer is listed like any other tab and cannot delay its
+      // siblings; `page` is an optional hint for reporting focus.
+      const correlated = correlatePagesWithTargets(browserTargets, pages);
+      return browserTargets.map(target => ({
+        targetId: target.targetId,
+        url: target.url,
+        title: target.title,
+        page: correlated.get(target.targetId)
+      }));
     }
-    return targets;
+    // Fallback for runtimes without a browser-level endpoint: identify pages
+    // in parallel with a per-page bound. A page that cannot identify itself
+    // in time is omitted here rather than suppressing healthy peers; the
+    // browser-level path above remains authoritative for real runtimes.
+    const identified = await Promise.all(pages.map(async page => {
+      try {
+        return { targetId: await this.targetIdForPage(runtime, page), url: pageUrl(page), page };
+      } catch {
+        return null;
+      }
+    }));
+    return identified.filter(Boolean);
   }
 
   async newTarget(profileName) {
@@ -268,10 +332,36 @@ export class ManagedPatchrightRuntime {
   async pageForTarget(profileName, targetId) {
     const runtime = this.runtimes.get(profileName);
     if (!runtimeHealthy(runtime)) throw runtimeError('PATCHRIGHT_RUNTIME_UNAVAILABLE', `managed Patchright profile ${profileName} is not active`);
-    for (const page of runtime.context.pages()) {
-      if (await this.targetIdForPage(runtime, page) === targetId) return page;
+    const pages = runtime.context.pages();
+    const notFound = () => runtimeError(
+      'PATCHRIGHT_TARGET_NOT_FOUND',
+      `Patchright page not found for target ${targetId} in profile ${profileName}`
+    );
+    const timedOutError = () => runtimeError(
+      'PATCHRIGHT_TARGET_TIMEOUT',
+      `Patchright target ${targetId} in profile ${profileName} could not be identified within ${this.targetAttachTimeoutMs}ms`
+    );
+    const identify = page => this.targetIdForPage(runtime, page);
+    const browserTargets = await this.browserLevelTargets(runtime);
+    if (browserTargets) {
+      const hit = browserTargets.find(target => target.targetId === targetId);
+      // A saved target absent from the browser-level inventory is stale.
+      // Fail specifically without attaching to any renderer.
+      if (!hit) throw notFound();
+      const { page, timedOut } = await findPageForBrowserTarget(
+        pages, hit, identify,
+        { timeoutMs: this.targetAttachTimeoutMs }
+      );
+      if (page) return page;
+      throw timedOut ? timedOutError() : notFound();
     }
-    throw runtimeError('PATCHRIGHT_TARGET_NOT_FOUND', `Patchright page not found for target ${targetId} in profile ${profileName}`);
+    const { page, timedOut } = await findPageByTargetId(pages, targetId, identify, {
+      timeoutMs: this.targetAttachTimeoutMs
+    });
+    if (page) return page;
+    // Without browser-level proof of absence, a hung candidate means the
+    // target cannot be proven stale, so report the timeout instead.
+    throw timedOut ? timedOutError() : notFound();
   }
 
   async closeProfile(profileName) {

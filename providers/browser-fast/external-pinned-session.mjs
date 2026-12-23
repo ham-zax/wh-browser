@@ -16,8 +16,15 @@ export async function readExternalCdpPages(port, { fetchImpl = fetch } = {}) {
   if (!websocket.startsWith(`ws://127.0.0.1:${port}/devtools/browser/`) || !Array.isArray(tabs)) {
     throw Error('External CDP endpoint identity changed');
   }
-  return { websocket, pages: new Map(tabs.filter(t => t.type === 'page' && TARGET_ID.test(String(t.id || '')))
-    .map(t => [t.id, String(t.url || '')])) };
+  const pageTabs = tabs.filter(t => t.type === 'page' && TARGET_ID.test(String(t.id || '')));
+  return {
+    websocket,
+    pages: new Map(pageTabs.map(t => [t.id, String(t.url || '')])),
+    targets: pageTabs.map(t => ({
+      id: t.id, url: String(t.url || ''), title: String(t.title || ''),
+      webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${t.id}`
+    }))
+  };
 }
 
 export function ownedBootstrapPage({ before, after, activeTargetId, selectedTargetId }) {
