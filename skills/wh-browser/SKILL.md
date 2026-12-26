@@ -74,18 +74,30 @@ you create.
 
 ## First pass and recovery
 
-For an authorized Fast session, list pages first and pick a task-owned or explicitly shared tab. Set `tab` to its stable ID. Keep the same profile and target throughout. This example assumes the default target.
+List pages first. This only reads the current state and never starts a browser.
 
 ```bash
 wh-browser fast observe '{"scope":"tabs"}'
 ```
 
+**An empty list (`"active_tab":null,"tabs":[]`) is normal on a cold start.** On managed Linux, set `URL` to your authorized page. The launcher starts the browser and returns `active_tab`.
+
 ```bash
-wh-browser fast inspect "$(jq -cn --arg tab "${tab:?}" '{tab:$tab,kind:"health"}')"
+tab=$(wh-browser open "${URL:?Set URL to the page you intend to open}" | jq -er .active_tab)
+wh-browser fast observe "$(jq -cn --arg tab "${tab:?}" '{tab:$tab,scope:"compact"}')"   # refs for click and fill
+wh-browser fast execute "$(jq -cn --arg tab "$tab" '{tab:$tab,actions:[{op:"click",target:"REF"}],final_state:"compact"}')"
+wh-browser fast inspect "$(jq -cn --arg tab "$tab" --arg path "$PWD/shot.png" '{tab:$tab,kind:"screenshot",path:$path}')"
 ```
+
+Replace `REF` with a ref from the observation, such as `@e5`. `navigate`, `click` and `tab_new` are `execute` actions, not commands, and `execute` always needs an existing `tab`, even for `tab_new`.
+
+**Tabs are listed:** on the managed Linux default, `wh-browser open <url>` still gives you a separate tab, so use it for a new task. On Windows or an external browser it navigates the current tab, so choose a task-owned or explicitly shared `tab` instead. Keep the same profile and target throughout.
+
+The Fast daemon stops after 30 idle minutes and closes managed tabs. If your managed Linux tab is gone, run `wh-browser open <url>` again.
 
 | Symptom or need | Next action |
 | --- | --- |
+| No tabs, or `tab must be a non-empty string` | On managed Linux, run `wh-browser open <url>` and use the returned `active_tab`. |
 | Daemon mismatch | Check [shared session ownership](#shared-sessions) before stopping anything. |
 | `LINUX_PROFILE_BACKEND_CONFLICT` or `WINDOWS_PROFILE_BACKEND_CONFLICT` | Check [target, backend and owner](references/targets-and-handoff.md). A swap closes all tabs on that profile. |
 | A tab creation timed out | List tabs again and match the baseline before retrying. Preserve uncertain tabs. |
@@ -100,7 +112,7 @@ wh-browser fast inspect "$(jq -cn --arg tab "${tab:?}" '{tab:$tab,kind:"health"}
 - Reuse one primary task tab with navigate. Keep at most three task-owned tabs open by default (primary plus two temporary pages); close temporary pages immediately after extracting their results. State a concrete reason before using a larger bounded budget.
 - Preserve tab/session IDs and target/backend/profile in checkpoints and compaction summaries. On a failed or partial tool call, inspect tabs before retrying: tab creation may already have succeeded. Do not blindly retry tab_new.
 - On completion, failure or cancellation, close every task-owned tab, including popups, and verify its ID is absent from a fresh tab list. Preserve baseline/user/other-agent tabs. An explicitly requested open page is a handoff: record its tab ID. Report remaining owned IDs if cleanup fails.
-- For Fast, observe each owned tab and execute `tab_close` with `final_state: "none"`. Verify with `scope: "tabs"`. Devtools: close_page for each owned pageId, then list_pages. Stopping a provider daemon does not prove shared browser tabs closed.
+- For Fast, observe each owned tab and execute `tab_close` with `final_state: "none"`. Verify with `scope: "tabs"`. The last tab cannot close (`Cannot close the last tab`): navigate it to `about:blank` and leave it. Devtools: close_page for each owned pageId, then list_pages. Stopping a provider daemon does not prove shared browser tabs closed.
 - Direct agent-browser: read its installed core guide, use one named session per task/run, and reuse it. Worktree-derived IDs collide for concurrent agents in the same worktree; add a stable task/worker suffix. For shared CDP, use --pin-tab and record owned targetId values; naming a session does not isolate cookies or grant ownership of existing tabs. Close owned tabs explicitly before closing that session. Verify via WH observe or read-only CDP discovery rather than reattaching a closed pinned session and accidentally creating a new tab.
 - For a task-owned standalone browser, close its named session at the end. Idle timeouts are a backup, not cleanup; headed and attached sessions may be exempt. Never use close --all or kill the shared browser as routine cleanup.
 - Keep an explicitly requested page open only as a recorded handoff. If ownership is uncertain, inspect it before cleanup; never close an arbitrary newly appeared tab. Preserve the selected application browser transport and publication guards.

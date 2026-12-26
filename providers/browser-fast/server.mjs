@@ -1368,6 +1368,19 @@ export function actionCommand(action) {
   }
 }
 
+const START_TAB_HINT = 'On managed Linux, run `wh-browser open <url>` or observe with scope "compact" and no tab, then execute navigate using active_tab. On Windows or external browsers, open may navigate the current tab. Use only a task-owned or explicitly shared tab. Keep the same browser selectors.';
+
+function requiredTab(value) {
+  if (value === undefined || value === null || value === '') {
+    throw fastError('INVALID_ARGUMENT', `tab must be a non-empty string. ${START_TAB_HINT}`);
+  }
+  return requiredString(value, 'tab');
+}
+
+function unknownToolError(name) {
+  return fastError('UNKNOWN_BROWSER_FAST_TOOL', `unknown tool: ${name}. Tools are observe, execute, inspect and watch. Page actions such as navigate and click are execute actions. ${START_TAB_HINT}`);
+}
+
 const MAX_TAB_BINDINGS = 512;
 
 class TabBindingRegistry {
@@ -1568,7 +1581,8 @@ export class FastBrowser {
       browser_target: target, browser_backend: selection.browserBackend ?? null,
       browser_profile: selection.browserProfile ?? null,
       active_tab: tabs.find(item => item.active)?.tab_id ?? null, tabs,
-      capabilities: { watch: supported, health: supported }
+      capabilities: { watch: supported, health: supported },
+      ...(tabs.length === 0 ? { hint: START_TAB_HINT } : {})
     };
   }
 
@@ -1700,7 +1714,7 @@ export class FastBrowser {
   }
 
   async execute({ browser_target, browser_backend, browser_profile, actions, stop_on_error = true, final_state = 'interactive', tab } = {}) {
-    const requestedTab = requiredString(tab, 'tab');
+    const requestedTab = requiredTab(tab);
     const { target, requested } = this.resolveBoundCallSelectors({
       browser_target,
       browser_backend,
@@ -1906,7 +1920,7 @@ export class FastBrowser {
     annotate = false,
     path: outputPath
   } = {}, signal) {
-    const requestedTab = requiredString(tab, 'tab');
+    const requestedTab = requiredTab(tab);
     const { target, requested } = this.resolveBoundCallSelectors({
       browser_target,
       browser_backend,
@@ -2056,14 +2070,14 @@ export function createBrowserFastServer({ browser } = {}) {
   const mcp = new McpServer(
     { name: 'browser-fast', version: '0.1.0' },
     {
-      instructions: `Fast resource-local browser interaction. Default target on this host: "${resolvedDefaultTarget}". Use observe scope=tabs for inventory and capabilities without allocating a tab. Use watch for read-only waits. On managed Linux CloakBrowser, a snapshot observe without tab allocates an independent tab workspace; reuse the returned active_tab for that task. Within this session, execute, inspect, and observe({ tab }) automatically inherit browser_target/browser_backend/browser_profile from the observed tab unless conflicting selectors are passed. Observe for stable refs/tabs plus bounded local site memory, execute mechanical sequences locally, and never assume failed or partial batches are safe to replay.`
+      instructions: `Fast resource-local browser interaction. Default target on this host: "${resolvedDefaultTarget}". Use observe scope=tabs for inventory and capabilities without allocating a tab. Use watch for read-only waits. On managed Linux Patchright or CloakBrowser, a snapshot observe without tab starts the browser if needed and allocates an independent tab workspace; reuse the returned active_tab for that task. Within this session, execute, inspect, and observe({ tab }) automatically inherit browser_target/browser_backend/browser_profile from the observed tab unless conflicting selectors are passed. Observe for stable refs/tabs plus bounded local site memory, execute mechanical sequences locally, and never assume failed or partial batches are safe to replay.`
     }
   );
   mcp.server.registerCapabilities({ tools: {} });
   mcp.server.setRequestHandler('tools/list', async () => ({ tools: [
     {
       name: 'observe',
-      description: 'Return compact interactive browser state with stable tab IDs, element refs, and bounded read-only local policy/site/platform memory for the current URL when available. Scope tabs returns existing tab metadata and watch/health capabilities without claiming or activating a page. For snapshots on managed Linux CloakBrowser, omitting tab allocates an independent tab workspace; pass a prior active_tab to continue that workspace. Unknown sites remain valid with empty memory.',
+      description: 'Return compact interactive browser state with stable tab IDs, element refs, and bounded read-only local policy/site/platform memory for the current URL when available. Scope tabs returns existing tab metadata and watch/health capabilities without claiming or activating a page. For snapshots on managed Linux Patchright or CloakBrowser, omitting tab starts the browser if needed and allocates an independent tab workspace; pass a prior active_tab to continue that workspace. Unknown sites remain valid with empty memory.',
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       inputSchema: {
         type: 'object',
@@ -2073,7 +2087,7 @@ export function createBrowserFastServer({ browser } = {}) {
           browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows patchright and cloakbrowser share %LOCALAPPDATA%\\mcp-dev-bridge\\cloakbrowser\\profiles\\<name> so one profile can swap between both.' },
           scope: { type: 'string', enum: ['interactive', 'compact', 'full', 'tabs'], default: 'interactive' },
           include_urls: { type: 'boolean', default: true },
-          tab: { type: 'string', minLength: 1, description: 'Optional stable tab ID or CDP target ID to continue/select before observing. For managed Linux CloakBrowser, omit it to allocate an independent workspace; reuse the returned active_tab on later observations for the same task.' }
+          tab: { type: 'string', minLength: 1, description: 'Optional stable tab ID or CDP target ID to continue/select before observing. For managed Linux Patchright or CloakBrowser, omit it to allocate an independent workspace; reuse the returned active_tab on later observations for the same task.' }
         },
         additionalProperties: false
       }
@@ -2137,7 +2151,7 @@ export function createBrowserFastServer({ browser } = {}) {
       if (request.params.name === 'execute') return jsonResult(await browser.execute(request.params.arguments ?? {}));
       if (request.params.name === 'watch') return jsonResult(await browser.watch(request.params.arguments ?? {}, signal));
       if (request.params.name === 'inspect') return jsonResult(await browser.inspect(request.params.arguments ?? {}, signal));
-      return errorResult(fastError('UNKNOWN_BROWSER_FAST_TOOL', `unknown tool: ${request.params.name}`));
+      return errorResult(unknownToolError(request.params.name));
     } catch (error) {
       return errorResult(error);
     }
@@ -2257,7 +2271,7 @@ class SharedDaemonBrowserProxy {
   async callTool(name, args = {}, signal) {
     signal?.throwIfAborted();
     if (!['observe', 'execute', 'inspect', 'watch'].includes(name)) {
-      return errorResult(fastError('UNKNOWN_BROWSER_FAST_TOOL', `unknown tool: ${name}`));
+      return errorResult(unknownToolError(name));
     }
     const forwardedArgs = this.explicitTargetOverride && args.browser_target === undefined && args.tab === undefined
       ? { ...args, browser_target: this.explicitTargetOverride }

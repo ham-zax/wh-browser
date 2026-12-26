@@ -27,9 +27,21 @@ test('inventory bypasses preparation, activation and snapshots, honors URL opt-o
   assert.deepEqual(inventory.tabs, [{tab_id:'tab1',active:true,title:'title'}]);
   assert.equal(inventory.active_tab, 'tab1');
   assert.equal('snapshot' in inventory, false);
+  assert.equal('hint' in inventory, false);
   assert.equal(inventory.capabilities.watch, false);
   await assert.rejects(browser.watch({tab:'tab1', text:'ready'}), {code:'BROWSER_FAST_UNSUPPORTED'});
   await assert.rejects(browser.watch({tab:'tab1', text:'ready', browser_target:'linux'}), /conflict|mismatch/i);
+});
+
+test('an empty inventory and a missing tab both say how to open a page', async () => {
+  const runner = { batch: assert.fail, withPages: (_, _sel, _tab, read) => read([]) };
+  const browser = new FastBrowser({runner});
+  const inventory = await browser.observe({scope:'tabs'});
+  assert.deepEqual(inventory.tabs, []);
+  assert.match(inventory.hint, /wh-browser open <url>/);
+  const missing = {code:'INVALID_ARGUMENT', message:/tab must be a non-empty string.*wh-browser open <url>/};
+  await assert.rejects(browser.execute({actions:[{op:'tab_new',url:'https://example.test'}]}), missing);
+  await assert.rejects(browser.inspect({kind:'health'}), missing);
 });
 
 test('a hanging or navigating tab cannot suppress its peers', { timeout: 2000 }, async () => {
