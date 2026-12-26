@@ -10,7 +10,7 @@ The launcher runs on Linux or WSL. Windows browser targets are selected from WSL
 
 | Tier | Choose it for | What it connects to |
 | --- | --- | --- |
-| **Fast** | Page discovery, interaction, health checks and waits | Managed Linux Patchright or CloakBrowser, or a configured Chrome or CloakBrowser target |
+| **Fast** | Page discovery, interaction, health checks and waits | Managed Linux Patchright, CloakBrowser or Blood Browser, or a configured Chrome or CloakBrowser target |
 | **DevTools** | Network, console and performance diagnostics | Chrome DevTools MCP |
 | **Daily** | Tasks that need a signed-in everyday browser | A desktop browser paired with the separate Browse extension and relay |
 
@@ -109,6 +109,7 @@ wh-browser profile list
 wh-browser profile add work
 wh-browser open --backend patchright work https://example.com
 wh-browser open --windows --backend patchright work https://example.com
+wh-browser open --backend bloodbrowser https://example.com
 wh-browser swap --linux work cloakbrowser https://example.com
 wh-browser swap --windows work cloakbrowser https://example.com
 wh-browser handoff work windows --backend patchright --url https://example.com
@@ -137,6 +138,7 @@ shows the managed Linux defaults.
 | --- | --- |
 | `~/.config/mcp-dev-bridge/browser-fast.json` | Targets, profiles and defaults |
 | `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles` | Shared persistent Linux profiles for Patchright and CloakBrowser (default state root `~/.local/state`) |
+| `$XDG_STATE_HOME/mcp-dev-bridge/bloodbrowser/profiles` | Persistent Blood Browser profiles, separate from the Chromium ones |
 | `%LOCALAPPDATA%\mcp-dev-bridge\cloakbrowser\profiles` | Shared persistent Windows profiles for Patchright and CloakBrowser |
 | `$XDG_RUNTIME_DIR/wh-browser/fast.sock` | Per-user Fast daemon shared by CLI and MCP clients |
 

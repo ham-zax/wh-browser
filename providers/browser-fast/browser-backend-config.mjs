@@ -16,6 +16,7 @@ export const OWNER_BROWSER_FAST_ENV_KEYS = new Set([
   'AGENT_BROWSER_EXECUTABLE_PATH',
   'MCP_BROWSER_DEFAULT_TARGET'
 ]);
+export const BROWSER_BACKENDS = ['chrome', 'patchright', 'cloakbrowser', 'bloodbrowser'];
 const OWNER_ENV_MAX_BYTES = 64 * 1024;
 const MAX_CONFIG_BYTES = 16 * 1024;
 const MAX_PROFILE_NAME_LENGTH = 64;
@@ -181,6 +182,16 @@ function resolveChrome(profileName) {
   };
 }
 
+function resolveBloodBrowser(profileName = 'default') {
+  return {
+    browser: 'bloodbrowser',
+    managed: true,
+    profileName,
+    profile: { humanize: false },
+    session: `mcp-browser-fast-linux-bloodbrowser-${profileName}`
+  };
+}
+
 function resolvePatchright(config, requestedProfile, target) {
   let profileName = requestedProfile;
   if (profileName === undefined && config?.linux?.browser === 'patchright') {
@@ -340,10 +351,12 @@ export async function resolveLinuxBrowserBackend({
   profile: requestedProfile,
   target = 'linux'
 } = {}) {
-  if (requestedBrowser !== undefined && !['chrome', 'patchright', 'cloakbrowser'].includes(requestedBrowser)) {
-    throw configError('BROWSER_FAST_BACKEND_INVALID', 'browser backend must be chrome, patchright, or cloakbrowser');
+  if (requestedBrowser !== undefined && !BROWSER_BACKENDS.includes(requestedBrowser)) {
+    throw configError('BROWSER_FAST_BACKEND_INVALID', `browser backend must be one of: ${BROWSER_BACKENDS.join(', ')}`);
   }
   if (requestedProfile !== undefined) requiredProfileName(requestedProfile, 'browser profile');
+  // Blood Browser has no per-profile options, so it needs no configuration entry.
+  if (requestedBrowser === 'bloodbrowser') return resolveBloodBrowser(requestedProfile);
   let stat;
   try {
     stat = await lstat(configFile);

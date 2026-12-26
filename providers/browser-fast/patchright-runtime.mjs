@@ -38,9 +38,10 @@ export async function readPatchrightEndpoint(userDataDir, options) {
   return readCloakBrowserEndpoint(userDataDir, options);
 }
 
-async function waitForEndpoint(userDataDir) {
+export async function waitForEndpoint(userDataDir, { signal } = {}) {
   const deadline = Date.now() + STARTUP_TIMEOUT_MS;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     const endpoint = await readPatchrightEndpoint(userDataDir, { allowMissing: true });
     if (endpoint) return endpoint;
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -117,6 +118,8 @@ function defaultHumanizeContext(context, { humanPreset = 'default' } = {}) {
 
 export class ManagedPatchrightRuntime {
   constructor({
+    browser = 'patchright',
+    label = 'Patchright',
     stateRoot = DEFAULT_PATCHRIGHT_STATE_ROOT,
     launch = (userDataDir, options) => chromium.launchPersistentContext(userDataDir, options),
     humanizeContext = defaultHumanizeContext,
@@ -124,6 +127,8 @@ export class ManagedPatchrightRuntime {
     targetInventoryTimeoutMs = TARGET_INVENTORY_TIMEOUT_MS,
     targetAttachTimeoutMs = TARGET_ATTACH_TIMEOUT_MS
   } = {}) {
+    this.browser = browser;
+    this.label = label;
     this.stateRoot = stateRoot;
     this.launch = launch;
     this.humanizeContext = humanizeContext;
@@ -135,12 +140,16 @@ export class ManagedPatchrightRuntime {
     this.closed = false;
   }
 
+  code(suffix) {
+    return `${this.browser.toUpperCase()}_${suffix}`;
+  }
+
   async ensure(backend) {
     if (this.closed) {
-      throw runtimeError('PATCHRIGHT_RUNTIME_CLOSED', 'managed Patchright runtime is shut down');
+      throw runtimeError(this.code('RUNTIME_CLOSED'), `managed ${this.label} runtime is shut down`);
     }
-    if (backend?.browser !== 'patchright' || backend?.managed !== true) {
-      throw runtimeError('PATCHRIGHT_BACKEND_INVALID', 'managed Patchright backend configuration is required');
+    if (backend?.browser !== this.browser || backend?.managed !== true) {
+      throw runtimeError(this.code('BACKEND_INVALID'), `managed ${this.label} backend configuration is required`);
     }
 
     const profileName = backend.profileName;
@@ -163,13 +172,13 @@ export class ManagedPatchrightRuntime {
       const profilesRoot = path.resolve(this.stateRoot, 'profiles');
       const userDataDir = path.resolve(profilesRoot, profileName);
       if (path.dirname(userDataDir) !== profilesRoot) {
-        throw runtimeError('PATCHRIGHT_PROFILE_INVALID', `managed Patchright profile must resolve beneath ${profilesRoot}`);
+        throw runtimeError(this.code('PROFILE_INVALID'), `managed ${this.label} profile must resolve beneath ${profilesRoot}`);
       }
 
       await adoptLegacyProfile(this.stateRoot, profileName, readCloakBrowserEndpoint);
       await fs.mkdir(userDataDir, { recursive: true });
 
-      const releaseLock = await acquireLinuxProfileLock(userDataDir, 'patchright', STARTUP_TIMEOUT_MS);
+      const releaseLock = await acquireLinuxProfileLock(userDataDir, this.browser, STARTUP_TIMEOUT_MS);
       let context;
       let ownsMarker = false;
       try {
@@ -177,15 +186,15 @@ export class ManagedPatchrightRuntime {
         if (live) {
           const marker = await readSessionMarker(userDataDir);
           const owner = marker?.port === live.port ? marker.backend : null;
-          if (owner && owner !== 'patchright') {
+          if (owner && owner !== this.browser) {
             throw runtimeError(
               'LINUX_PROFILE_BACKEND_CONFLICT',
-              `Linux profile ${profileName} is currently open in ${owner} (port ${live.port}); close it or run \`wh-browser swap --linux ${profileName} patchright\``
+              `Linux profile ${profileName} is currently open in ${owner} (port ${live.port}); close it or run \`wh-browser swap --linux ${profileName} ${this.browser}\``
             );
           }
           throw runtimeError(
-            'PATCHRIGHT_PROFILE_IN_USE',
-            `managed Patchright profile ${profileName} already has a live DevTools endpoint at ${live.browserUrl}`
+            this.code('PROFILE_IN_USE'),
+            `managed ${this.label} profile ${profileName} already has a live DevTools endpoint at ${live.browserUrl}`
           );
         }
         await fs.rm(path.join(userDataDir, 'DevToolsActivePort'), { force: true });
@@ -197,7 +206,7 @@ export class ManagedPatchrightRuntime {
         context = await this.launch(userDataDir, launchOptions);
         if (this.closed) {
           await context.close().catch(() => {});
-          throw runtimeError('PATCHRIGHT_RUNTIME_CLOSED', 'managed Patchright runtime is shut down');
+          throw runtimeError(this.code('RUNTIME_CLOSED'), `managed ${this.label} runtime is shut down`);
         }
         if (profile.humanize !== false) {
           await this.humanizeContext(context, { humanPreset: profile.humanPreset ?? 'default' });
@@ -205,10 +214,10 @@ export class ManagedPatchrightRuntime {
         const endpoint = await waitForEndpoint(userDataDir);
         if (this.closed) {
           await context.close().catch(() => {});
-          throw runtimeError('PATCHRIGHT_RUNTIME_CLOSED', 'managed Patchright runtime is shut down');
+          throw runtimeError(this.code('RUNTIME_CLOSED'), `managed ${this.label} runtime is shut down`);
         }
         await writeSessionMarker(userDataDir, {
-          backend: 'patchright',
+          backend: this.browser,
           port: endpoint.port,
           wsEndpoint: endpoint.wsEndpoint,
           pid: process.pid,
@@ -234,7 +243,7 @@ export class ManagedPatchrightRuntime {
         if (ownsMarker) await removeSessionMarker(userDataDir);
         throw error?.code
           ? error
-          : runtimeError('PATCHRIGHT_START_FAILED', `could not start managed Patchright profile ${profileName}`, error);
+          : runtimeError(this.code('START_FAILED'), `could not start managed ${this.label} profile ${profileName}`, error);
       } finally {
         await releaseLock();
       }
@@ -270,7 +279,7 @@ export class ManagedPatchrightRuntime {
         const info = await session.send('Target.getTargetInfo', {}, { timeout: this.targetAttachTimeoutMs });
         const targetId = info?.targetInfo?.targetId;
         if (typeof targetId !== 'string' || targetId.length === 0) {
-          throw runtimeError('PATCHRIGHT_TARGET_INVALID', 'Patchright page did not expose a CDP target id');
+          throw runtimeError(this.code('TARGET_INVALID'), `${this.label} page did not expose a CDP target id`);
         }
         return targetId;
       } finally {
@@ -280,8 +289,8 @@ export class ManagedPatchrightRuntime {
     let timer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(runtimeError(
-        'PATCHRIGHT_TARGET_TIMEOUT',
-        `Patchright target lookup timed out after ${this.targetAttachTimeoutMs}ms`
+        this.code('TARGET_TIMEOUT'),
+        `${this.label} target lookup timed out after ${this.targetAttachTimeoutMs}ms`
       )), this.targetAttachTimeoutMs);
     });
     try {
@@ -293,7 +302,7 @@ export class ManagedPatchrightRuntime {
 
   async listTargets(profileName) {
     const runtime = this.runtimes.get(profileName);
-    if (!runtimeHealthy(runtime)) throw runtimeError('PATCHRIGHT_RUNTIME_UNAVAILABLE', `managed Patchright profile ${profileName} is not active`);
+    if (!runtimeHealthy(runtime)) throw runtimeError(this.code('RUNTIME_UNAVAILABLE'), `managed ${this.label} profile ${profileName} is not active`);
     const pages = runtime.context.pages();
     const browserTargets = await this.browserLevelTargets(runtime);
     if (browserTargets) {
@@ -324,22 +333,22 @@ export class ManagedPatchrightRuntime {
 
   async newTarget(profileName) {
     const runtime = this.runtimes.get(profileName);
-    if (!runtimeHealthy(runtime)) throw runtimeError('PATCHRIGHT_RUNTIME_UNAVAILABLE', `managed Patchright profile ${profileName} is not active`);
+    if (!runtimeHealthy(runtime)) throw runtimeError(this.code('RUNTIME_UNAVAILABLE'), `managed ${this.label} profile ${profileName} is not active`);
     const page = await runtime.context.newPage();
     return { targetId: await this.targetIdForPage(runtime, page), page };
   }
 
   async pageForTarget(profileName, targetId) {
     const runtime = this.runtimes.get(profileName);
-    if (!runtimeHealthy(runtime)) throw runtimeError('PATCHRIGHT_RUNTIME_UNAVAILABLE', `managed Patchright profile ${profileName} is not active`);
+    if (!runtimeHealthy(runtime)) throw runtimeError(this.code('RUNTIME_UNAVAILABLE'), `managed ${this.label} profile ${profileName} is not active`);
     const pages = runtime.context.pages();
     const notFound = () => runtimeError(
-      'PATCHRIGHT_TARGET_NOT_FOUND',
-      `Patchright page not found for target ${targetId} in profile ${profileName}`
+      this.code('TARGET_NOT_FOUND'),
+      `${this.label} page not found for target ${targetId} in profile ${profileName}`
     );
     const timedOutError = () => runtimeError(
-      'PATCHRIGHT_TARGET_TIMEOUT',
-      `Patchright target ${targetId} in profile ${profileName} could not be identified within ${this.targetAttachTimeoutMs}ms`
+      this.code('TARGET_TIMEOUT'),
+      `${this.label} target ${targetId} in profile ${profileName} could not be identified within ${this.targetAttachTimeoutMs}ms`
     );
     const identify = page => this.targetIdForPage(runtime, page);
     const browserTargets = await this.browserLevelTargets(runtime);

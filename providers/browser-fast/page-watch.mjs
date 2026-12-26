@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { BROWSER_BACKENDS } from './browser-backend-config.mjs';
 
 const MAX_TIMEOUT = 600_000;
 const MAX_BYTES = 16_384;
@@ -8,7 +9,7 @@ export const watchSchema = {
   type: 'object',
   properties: {
     browser_target: { type: 'string', enum: ['linux', 'windows'] },
-    browser_backend: { type: 'string', enum: ['chrome', 'patchright', 'cloakbrowser'] },
+    browser_backend: { type: 'string', enum: BROWSER_BACKENDS },
     browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$' },
     tab: { type: 'string', minLength: 1 },
     selector: { type: 'string', minLength: 1, maxLength: 2048, description: 'CSS selector, first matching element.' },

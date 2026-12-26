@@ -7,7 +7,7 @@
 //        wh-browser status                             (running daemons)
 //        wh-browser profile list|add|remove ...        (manage CloakBrowser profiles)
 //        wh-browser proxy set <profile> <url|off>      (set or clear profile proxy)
-//        wh-browser open|login [--windows] [--backend chrome|patchright|cloakbrowser] [--swap] [profile] [url]
+//        wh-browser open|login [--windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]
 //        wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]
 //        wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--from-backend ...] [--url URL] [--close-source] [--swap]
 const { spawn, spawnSync } = require("node:child_process");
@@ -541,8 +541,8 @@ async function handleOpenCommand(args) {
     const arg = args[i];
     if (arg === "--backend" || arg === "-b") {
       backend = args[++i];
-      if (!["chrome", "patchright", "cloakbrowser"].includes(backend)) {
-        throw new Error("--backend must be chrome, patchright, or cloakbrowser");
+      if (!["chrome", "patchright", "cloakbrowser", "bloodbrowser"].includes(backend)) {
+        throw new Error("--backend must be chrome, patchright, cloakbrowser, or bloodbrowser");
       }
     } else if (arg === "--target" || arg === "-t") {
       target = args[++i];
@@ -556,7 +556,7 @@ async function handleOpenCommand(args) {
     } else if (!url && /^https?:\/\//i.test(arg)) url = arg;
     else if (!profile) profile = validProfileName(arg);
     else if (!url) url = arg;
-    else throw new Error("usage: wh-browser open [--windows|--target linux|windows] [--backend chrome|patchright|cloakbrowser] [--swap] [profile] [url]");
+    else throw new Error("usage: wh-browser open [--windows|--target linux|windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]");
   }
   if (!backend) {
     const cfg = readBrowserFastConfig();

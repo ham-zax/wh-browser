@@ -30,7 +30,7 @@ wh-browser <fast|devtools|daily> schema <tool>        # Daily shows command help
 wh-browser <fast|devtools|daily> <tool> '<json>'      # call; use '-' to read JSON from stdin
 wh-browser profile list|add|remove ...          # manage CloakBrowser profiles & inspect Patchright profiles
 wh-browser proxy set <profile> <url|off>        # set or clear a profile proxy
-wh-browser open [--windows] [--backend chrome|patchright|cloakbrowser] [--swap] [profile] [url]  # open visible browser for manual login
+wh-browser open [--windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]  # open visible browser for manual login
 wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]  # cleanly swap a shared profile between Patchright and CloakBrowser
 wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--url URL] [--close-source] [--swap]  # carry logins/storage/tabs across OSes via CDP
 ```
@@ -45,6 +45,10 @@ Exit code 1 on tool error.
 | The user's own everyday browser: their real logins, extensions, existing tabs, 2FA handoff | **daily** |
 
 Escalate only when the cheaper tier can't do it.
+
+For light reading of public pages, Fast can use [Blood Browser](references/targets-and-handoff.md#blood-browser),
+an experimental non-Chromium engine: `wh-browser open --backend bloodbrowser <url>`.
+Keep the default browser for sign-ins, bot-protected sites, media and visual checks.
 
 To save memory or CPU here, a browser can also run on
 [another machine over SSH](references/targets-and-handoff.md#use-a-browser-on-another-machine).

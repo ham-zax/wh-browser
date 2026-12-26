@@ -6,12 +6,33 @@
 | **Linux Patchright (V2, WSLg)** | `"browser_target":"linux","browser_backend":"patchright","browser_profile":"default"` | Default on this WSL workstation (`MCP_BROWSER_DEFAULT_TARGET=linux` in `owner/gui.env`). Stealth Patchright driving real Chrome (`channel: "chrome"`, hardware GPU, `--disable-blink-features=AutomationControlled`, `viewport: null`) with **behavioral humanization enabled by default** (`humanize: true`, curved Bezier mouse trajectories, realistic typing cadence, notched scrolling, `humanPreset: "default"\|"careful"`), sharing `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles/<name>` with Linux CloakBrowser (unlimited concurrent Patchright profiles; full `watch`/`health`/`devtools` support). |
 | **Linux CloakBrowser (V2, WSLg)** | `"browser_target":"linux","browser_backend":"cloakbrowser","browser_profile":"x-main"` | Stealth Chromium sharing `$XDG_STATE_HOME/mcp-dev-bridge/cloakbrowser/profiles/<name>` with Linux Patchright, with humanized input and optional per-profile `proxy`/`geoip`. Free license allows 1 concurrent profile; pass `browser_profile` explicitly. `devtools` attaches after `fast` starts the profile. |
 | **Linux Chrome (WSLg)** | `"browser_target":"linux","browser_backend":"chrome","browser_profile":"work"` | Stock Google Chrome with auto-created persistent profiles under `$XDG_STATE_HOME/mcp-dev-bridge/chrome-profiles` and no concurrent session limit. |
+| **Linux Blood Browser** | `"browser_target":"linux","browser_backend":"bloodbrowser","browser_profile":"default"` | Experimental, headless and Linux only. Auto-created profiles have their own storage. See [Blood Browser](#blood-browser). |
 | **Linux External CDP (V1, headless server)** | `"browser_target":"linux","browser_backend":"cloakbrowser"` (omit `browser_profile`) | Used when `browser-fast.json` has `version: 1` (`cdpPort: 9222`, e.g. headless ARM server). Never pass `browser_profile` on V1. |
 | **Windows Patchright / CloakBrowser / Chrome** | `"browser_target":"windows","browser_backend":"patchright"\|"cloakbrowser"\|"chrome","browser_profile":"<name>"` | Native Windows Chrome (via Patchright or dedicated Chrome) or `win32-x64` CloakBrowser reaching Windows localhost/GPU directly, with native Windows `scope:"tabs"`, `health`, and `watch`. Windows `patchright` and `cloakbrowser` share `%LOCALAPPDATA%\mcp-dev-bridge\cloakbrowser\profiles\<name>` so the same profile swaps cleanly between both via `wh-browser swap --windows <profile> <patchright\|cloakbrowser>` (fails closed without `--swap` if already open in the other backend). |
 
 Keep the same target, backend and profile on every call. Daily selects a
 paired browser through Browse. For login, MFA or human verification, pause
 and let the user complete the prompt in the visible browser.
+
+### Blood Browser
+
+[Blood Browser](https://bloodbrowser.context.dev/) is a separate headless engine, not Chromium.
+Fast starts `~/.local/bin/blood-browser`, or the path in `BLOOD_BROWSER_BIN`, and
+needs no `browser-fast.json` entry. Each tab is its own process, so close tabs you
+no longer need.
+
+```bash
+wh-browser open --backend bloodbrowser https://example.com
+```
+
+- It is pre-alpha and its TLS code is unaudited. Use it for public pages and test
+  data, never for sign-ins or secrets.
+- Layout can differ from Chrome, so do visual checks in Patchright. Audio and
+  video do not play, and sites that block automation will block it.
+- If a page is blank or incomplete, retry it in Patchright before calling the site broken.
+- There is no window. Humanized input, proxies, `swap`, `handoff` and Windows are
+  not supported.
+- Profiles live under `$XDG_STATE_HOME/mcp-dev-bridge/bloodbrowser/profiles`.
 
 ### Swap a profile between Patchright and CloakBrowser (Linux or Windows)
 
