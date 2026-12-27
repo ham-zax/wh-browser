@@ -832,6 +832,10 @@ test('Windows Agent Browser runner provisions native runtime and validates tab c
     ['click', '@e2']
   ], { bail: false, tab: 'TARGET-ABC' });
 
+  // First use attaches unpinned and selects the requested tab, so no blank tab appears.
+  const attach = nativeCalls.splice(0, 2);
+  assert.deepEqual(attach.map(call => JSON.parse(call.options.input)), [[['tab', 'list']], [['tab', 'TARGET-ABC']]]);
+  assert.ok(attach.every(call => !JSON.parse(call.args[2]).includes('--pin-tab')));
   assert.equal(nativeCalls.length, 2);
   assert.deepEqual(JSON.parse(nativeCalls[0].options.input), [['tab', 'list']]);
   const contextArgs = JSON.parse(nativeCalls[0].args[2]);

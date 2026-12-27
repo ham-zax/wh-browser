@@ -33,7 +33,7 @@ import {
   readBrowserLevelTargets,
   readTargetInfo
 } from './target-info.mjs';
-import { readExternalCdpPages, ownedBootstrapPage, closeExternalOwnedPage } from './external-pinned-session.mjs';
+import { readExternalCdpPages, closeExternalOwnedPage } from './external-pinned-session.mjs';
 import targetProbe from './windows-page-watch.cjs';
 
 export const AGENT_BROWSER_VERSION = '0.45.0';
@@ -348,6 +348,7 @@ export class AgentBrowserRunner {
     this.windowsEndpoints = new Map();
     this.linuxSessions = new Map();
     this.externalPinnedReady = new Map();
+    this.windowsPinnedReady = new Map();
     this.externalDefaultOwned = new Map();
     this.externalDefaultInspected = new Set();
     this.cloakbrowserClaims = new Map();
@@ -485,7 +486,31 @@ export class AgentBrowserRunner {
     return normalized;
   }
 
-  async windowsBatch(commands, { bail = true, browserBackend = 'chrome', browserProfile } = {}) {
+  // A first attach with --pin-tab always opens an extra about:blank tab (see
+  // ensureExternalPinnedSession). Attach unpinned, then choose the tab to pin: the
+  // requested one, else an unused blank one, else a new one. Never a tab with content.
+  async ensureWindowsPinnedSession(session, wsEndpoint, requestedTab, run) {
+    const previous = this.windowsPinnedReady.get(session);
+    if (previous?.wsEndpoint === wsEndpoint) return previous.ready;
+    const ready = (async () => {
+      const [listed] = (await run([['tab', 'list']], { pin: false })).items;
+      // Leave failures to the caller's own command. A live session already has its tab.
+      if (listed?.success !== true || listed.result?.lifecycle?.reused === true) return;
+      const tabs = listed.result?.tabs ?? [];
+      const choice = tabs.find(item => item.targetId === requestedTab) ?? tabs.find(item => item.url === 'about:blank');
+      const [selected] = choice ? (await run([['tab', choice.targetId]], { pin: false })).items : [];
+      if (selected?.success !== true) await run([['tab', 'new']], { pin: false });
+    })();
+    this.windowsPinnedReady.set(session, { wsEndpoint, ready });
+    try {
+      await ready;
+    } catch (error) {
+      this.windowsPinnedReady.delete(session);
+      throw error;
+    }
+  }
+
+  async windowsBatch(commands, { bail = true, browserBackend = 'chrome', browserProfile, sessionTab } = {}) {
     const runtime = await this.windowsRuntime(browserProfile, browserBackend);
     this.windowsEndpoints.set(JSON.stringify([browserBackend, browserProfile]), {
       wsEndpoint: runtime.wsEndpoint,
@@ -498,24 +523,25 @@ export class AgentBrowserRunner {
       : browserBackend === 'patchright'
         ? `${DEFAULT_SESSION_PREFIX}-windows-patchright`
         : `${DEFAULT_SESSION_PREFIX}-windows`;
-    const args = [
-      '--session', browserProfile === undefined
-        ? sessionBase
-        : `${sessionBase}-${browserProfile}`,
+    const session = browserProfile === undefined ? sessionBase : `${sessionBase}-${browserProfile}`;
+    const run = async (batchCommands, { pin = true } = {}) => parseAgentBrowserBatch(await this.runWindowsAgentBrowser(runtime, [
+      '--session', session,
       '--cdp', runtime.wsEndpoint,
-      '--pin-tab',
+      ...(pin ? ['--pin-tab'] : []),
       '--idle-timeout', '0',
       '--max-output', String(AGENT_BROWSER_MAX_OUTPUT_CHARS),
-      'batch'
-    ];
-    if (bail) args.push('--bail');
-    args.push('--json');
-    const result = await this.runWindowsAgentBrowser(runtime, args, {
-      input: JSON.stringify(commands),
+      'batch',
+      ...(bail ? ['--bail'] : []),
+      '--json'
+    ], {
+      input: JSON.stringify(batchCommands),
       acceptNonZero: true
-    });
+    }));
+    const requestedTab = commands[0]?.[0] === 'tab' && commands[0].length === 2 && commands[0][1] !== 'list' && commands[0][1] !== 'new'
+      ? commands[0][1] : sessionTab;
+    await this.ensureWindowsPinnedSession(session, runtime.wsEndpoint, requestedTab, run);
     return {
-      ...parseAgentBrowserBatch(result),
+      ...(await run(commands)),
       browserBackend,
       browserProfile: browserProfile ?? null
     };
@@ -701,7 +727,7 @@ export class AgentBrowserRunner {
     return session;
   }
 
-  async linuxAgentBatch(backend, commands, { bail = true } = {}) {
+  async linuxAgentBatch(backend, commands, { bail = true, pin = true } = {}) {
     const session = backend.session;
     const env = { ...this.env, AGENT_BROWSER_NO_XVFB: '1' };
     if (backend.cdp !== undefined) {
@@ -723,7 +749,7 @@ export class AgentBrowserRunner {
       '--session', session,
       ...(backend.cdp === undefined ? [] : ['--cdp', backend.cdp]),
       '--headed',
-      '--pin-tab',
+      ...(pin ? ['--pin-tab'] : []),
       '--idle-timeout', idleTimeout,
       '--max-output', String(AGENT_BROWSER_MAX_OUTPUT_CHARS),
       'batch'
@@ -919,51 +945,37 @@ export class AgentBrowserRunner {
   }
 
   async ensureExternalPinnedSession(selected, session, sessionTab) {
-    // Creating a pinned Agent Browser session on an already running browser
-    // (external CDP 9222 or a managed CloakBrowser runtime) silently adds an
-    // about:blank page that `agent-browser close` does not remove.
-    // Initialize on the explicitly selected tab and reclaim ONLY the blank
-    // target proven to have been allocated by this very session.
+    // Attaching a new session with --pin-tab always opens an extra about:blank tab.
+    // An unpinned attach borrows an existing tab instead, so select ours first.
+    // Every later command passes --pin-tab, which pins that selection in place.
     if (!/^\d{2,5}$/.test(String(selected.cdp || ''))
         || !/^[a-f0-9]{32}$/i.test(String(sessionTab || ''))) return;
     const previous = this.externalPinnedReady.get(session);
     if (previous) return previous;
     const initialization = (async () => {
-      const before = await readExternalCdpPages(selected.cdp);
-      if (!before.pages.has(sessionTab)) {
+      const { pages } = await readExternalCdpPages(selected.cdp);
+      if (!pages.has(sessionTab)) {
         throw fastError('BROWSER_FAST_TAB_NOT_FOUND', `tab ${sessionTab} is no longer open in the selected browser`);
       }
-      const first = await this.linuxAgentBatch({ ...selected, session }, [['tab', 'list']], { bail: true });
-      const listing = first.items?.[0];
-      if (listing?.success !== true) throw fastError('BROWSER_FAST_PIN_INIT_FAILED', listing?.error || 'initial tab listing failed');
-      const active = (listing.result?.tabs || []).find(tab => tab.active === true)?.targetId;
-      const after = await readExternalCdpPages(selected.cdp);
-      const blank = ownedBootstrapPage({ before, after, activeTargetId: active, selectedTargetId: sessionTab });
-      let bindError = null;
-      try {
-        const selectedTab = await this.linuxAgentBatch({ ...selected, session }, [['tab', sessionTab]], { bail: true });
-        if (selectedTab.items?.[0]?.success !== true) {
-          throw fastError('BROWSER_FAST_PIN_INIT_FAILED', selectedTab.items?.[0]?.error || 'could not bind pre-existing tab');
-        }
-      } catch (error) {
-        bindError = error;
+      const bound = await this.linuxAgentBatch({ ...selected, session }, [['tab', sessionTab]], { bail: true, pin: false });
+      if (bound.items?.[0]?.success !== true) {
+        throw fastError('BROWSER_FAST_PIN_INIT_FAILED', bound.items?.[0]?.error || 'could not bind pre-existing tab');
       }
-      if (blank) {
-        const current = await readExternalCdpPages(selected.cdp);
-        if (current.websocket !== before.websocket || current.pages.get(blank) !== 'about:blank') {
-          throw fastError('BROWSER_FAST_PIN_INIT_UNCERTAIN', 'session bootstrap tab changed; refusing unverified cleanup');
-        }
-        await closeExternalOwnedPage(before.websocket, blank);
-        const verified = await readExternalCdpPages(selected.cdp);
-        if (verified.pages.has(blank)) throw fastError('BROWSER_FAST_PIN_INIT_UNCERTAIN', 'session bootstrap tab remains after exact cleanup');
-      }
-      if (bindError) throw bindError;
     })().catch(error => {
       this.externalPinnedReady.delete(session);
       throw error;
     });
     this.externalPinnedReady.set(session, initialization);
     return initialization;
+  }
+
+  // Headed Chrome opens its own New Tab page beside the tab Agent Browser uses.
+  // Call this only right after launching that Chrome, before anyone else can own a tab.
+  async closeStartupNewTab(backend) {
+    const { port } = new URL(cdpUrl(await this.linuxAgentBatch(backend, [['get', 'cdp-url']])));
+    const { websocket, pages } = await readExternalCdpPages(port);
+    const startup = [...pages].filter(([, url]) => url === 'chrome://newtab/');
+    if (startup.length === 1 && pages.size > 1) await closeExternalOwnedPage(websocket, startup[0][0]);
   }
 
   async linuxBatch(commands, { bail = true, browserBackend, browserProfile, sessionTab } = {}) {
@@ -988,6 +1000,9 @@ export class AgentBrowserRunner {
       initialInventory = await readExternalCdpPages(selected.cdp);
     }
     const result = await this.linuxAgentBatch({ ...selected, session }, commands, { bail });
+    if (selected.cdp === undefined && result.items.some(item => item?.result?.lifecycle?.launched === true)) {
+      await this.closeStartupNewTab({ ...selected, session }).catch(() => {}); // Cosmetic: never fail the caller's batch.
+    }
     if (initialInventory) {
       try {
         const later = await readExternalCdpPages(selected.cdp);
@@ -1293,6 +1308,7 @@ export class AgentBrowserRunner {
     const sessions = [...this.linuxSessions];
     this.linuxSessions.clear();
     this.externalPinnedReady.clear();
+    this.windowsPinnedReady.clear();
     this.tabSessions.clear();
     const defaultOwned = [...this.externalDefaultOwned.values()];
     this.externalDefaultOwned.clear();

@@ -1,5 +1,5 @@
-// Cleanup for the implicit blank page that agent-browser creates when
-// attaching a NEW pinned session to an EXTERNAL Chromium CDP endpoint.
+// Tab inventory and exact cleanup for an external Chromium CDP endpoint.
+// Attaching a new pinned Agent Browser session without a tab opens a blank page.
 // Never close a page merely because its URL is blank; ownership is proved by
 // the session's own first active target ID and a before/after CDP inventory.
 const TARGET_ID = /^[a-f0-9]{32}$/i;
@@ -25,19 +25,6 @@ export async function readExternalCdpPages(port, { fetchImpl = fetch } = {}) {
       webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${t.id}`
     }))
   };
-}
-
-export function ownedBootstrapPage({ before, after, activeTargetId, selectedTargetId }) {
-  if (!TARGET_ID.test(String(selectedTargetId || '')) || !before.pages.has(selectedTargetId)) {
-    throw Error('Requested browser tab was not in the pre-session inventory');
-  }
-  if (after.websocket !== before.websocket) throw Error('External Chrome restarted during session bootstrap');
-  const added = [...after.pages].filter(([id]) => !before.pages.has(id));
-  if (added.length === 0) return null; // Reattached to a pre-existing session, not a new allocation.
-  if (added.length !== 1 || added[0][0] !== activeTargetId || added[0][1] !== 'about:blank') {
-    throw Error('New pinned Agent Browser page ownership is ambiguous');
-  }
-  return activeTargetId;
 }
 
 export async function closeExternalOwnedPage(websocket, targetId, {
