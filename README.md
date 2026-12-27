@@ -169,6 +169,15 @@ your absolute path. For DevTools or Daily, change the final argument to
 
 The bundled [WH Browser skill](skills/wh-browser/SKILL.md) documents tier
 selection, tab ownership, bounded watches, and CLI usage for coding agents.
+This repository holds the master copy. To add it on another machine with
+[Skillshare](https://skillshare.runkids.cc), run:
+
+```bash
+skillshare install ham-zax/wh-browser/skills/wh-browser
+skillshare sync
+```
+
+Without Skillshare, link `skills/wh-browser` into your agent's skills folder.
 
 ### WebHarness
 

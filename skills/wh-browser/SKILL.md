@@ -16,7 +16,8 @@ by the browser state you need. Keep the same entry point and tab for the task.
 
 For local stdio clients, set the command to the absolute path of
 `~/.local/bin/wh-browser` and pass the arguments separately. The standalone
-checkout at `~/repo/wh-browser` owns the launcher and its `scripts/install.sh`.
+checkout at `~/repo/wh-browser` owns the launcher. If `wh-browser` is missing,
+clone <https://github.com/ham-zax/wh-browser> there and follow its README to install.
 For website agents, the optional WebHarness `wh-browser` extension exposes the
 servers through Local. Use `tool_call` with the selected server and tool.
 Check the exposed catalog if a route is missing.
