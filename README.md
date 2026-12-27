@@ -111,7 +111,7 @@ wh-browser open --backend patchright work https://example.com
 wh-browser open --windows --backend patchright work https://example.com
 wh-browser open --backend bloodbrowser https://example.com
 wh-browser view                       # live window for the Blood Browser tab
-wh-browser read https://example.com   # page text, with automatic browser choice
+wh-browser read https://example.com   # page text, without opening a tab when possible
 wh-browser swap --linux work cloakbrowser https://example.com
 wh-browser swap --windows work cloakbrowser https://example.com
 wh-browser handoff work windows --backend patchright --url https://example.com

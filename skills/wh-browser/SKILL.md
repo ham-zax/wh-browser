@@ -31,7 +31,7 @@ wh-browser <fast|devtools|daily> <tool> '<json>'      # call; use '-' to read JS
 wh-browser profile list|add|remove ...          # manage CloakBrowser profiles & inspect Patchright profiles
 wh-browser proxy set <profile> <url|off>        # set or clear a profile proxy
 wh-browser open [--windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]  # open visible browser for manual login
-wh-browser read [profile] <url>                 # page text; picks the browser itself
+wh-browser read [--full] [--links] [--browser] [profile] <url>  # page text; opens no tab when it can
 wh-browser view [--profile NAME] [tab]          # live window for a headless Blood Browser tab
 wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]  # cleanly swap a shared profile between Patchright and CloakBrowser
 wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--url URL] [--close-source] [--swap]  # carry logins/storage/tabs across OSes via CDP
@@ -50,15 +50,20 @@ Escalate only when the cheaper tier can't do it.
 
 Start with one of these two commands:
 
-- **To read a public page:** `wh-browser read <url>` returns `text`, `title` and `active_tab`.
-  It uses the light [Blood Browser](references/targets-and-handoff.md#blood-browser) first and
-  retries in the default browser when the page is blocked, empty or needs a login.
-  `fallback_reason` says why it switched. `problem` means the default browser was stopped too.
+- **To read a public page:** `wh-browser read <url>` returns `text`, `title` and `url`.
+  It asks [Blood Browser](references/targets-and-handoff.md#blood-browser) for the main content
+  without opening a tab, and runs page scripts only if needed. It uses the default browser when
+  the page is blocked, almost empty or needs a login, and `fallback_reason` says why.
+  - Add `--full` for text over 20,000 characters and `--links` for link addresses.
+  - Add `--browser` if text you expected is missing. A named profile also uses the real browser.
+  - `problem` means the default browser was stopped too. That tab stays open as `active_tab`
+    so the user can sign in. Otherwise `read` leaves no tab behind.
 - **To interact, sign in or check visuals:** `wh-browser open <url>` returns `active_tab` and
-  a `snapshot` with refs, so act on it directly without a separate `observe`.
+  a `snapshot` with refs, so act on it directly without a separate `observe`. It opens a new
+  tab on Linux. Close it with `tab_close` when you finish.
 
-Replies over 20,000 characters end with `truncated`, which gives the command for the rest.
-Both commands open a new tab on Linux. Close it with `tab_close` when you finish.
+On long pages the snapshot holds only what is on screen, and `partial` says how much. Scroll, or
+`observe` with `"area":"page"` for the whole page. Add `"include_urls":true` for link addresses.
 
 To save memory or CPU here, a browser can also run on
 [another machine over SSH](references/targets-and-handoff.md#use-a-browser-on-another-machine).
@@ -98,8 +103,8 @@ wh-browser fast observe '{"scope":"tabs"}'
 
 ```bash
 tab=$(wh-browser open "${URL:?Set URL to the page you intend to open}" | jq -er .active_tab)
-wh-browser fast observe "$(jq -cn --arg tab "${tab:?}" '{tab:$tab,scope:"compact"}')"   # refs for click and fill
-wh-browser fast execute "$(jq -cn --arg tab "$tab" '{tab:$tab,actions:[{op:"click",target:"REF"}],final_state:"compact"}')"
+wh-browser fast observe "$(jq -cn --arg tab "${tab:?}" '{tab:$tab}')"   # refs for click and fill
+wh-browser fast execute "$(jq -cn --arg tab "$tab" '{tab:$tab,actions:[{op:"click",target:"REF"}]}')"
 wh-browser fast inspect "$(jq -cn --arg tab "$tab" --arg path "$PWD/shot.png" '{tab:$tab,kind:"screenshot",path:$path}')"
 ```
 

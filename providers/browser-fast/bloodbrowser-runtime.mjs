@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'patchright';
 import { ManagedPatchrightRuntime, waitForEndpoint } from './patchright-runtime.mjs';
+import { findBloodBrowser } from './find-blood-browser.mjs';
+
+export { findBloodBrowser };
 
 const STATE_BASE = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state');
 // Blood Browser keeps its own storage format, so its profiles never share a Chromium directory.
@@ -15,25 +17,6 @@ function bloodError(code, message, cause) {
   const error = new Error(`${code}: ${message}`, cause ? { cause } : undefined);
   error.code = code;
   return error;
-}
-
-export function findBloodBrowser(env = process.env) {
-  const candidates = env.BLOOD_BROWSER_BIN
-    ? [env.BLOOD_BROWSER_BIN]
-    : [
-        path.join(os.homedir(), '.local', 'bin', 'blood-browser'),
-        ...(env.PATH ?? '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, 'blood-browser'))
-      ];
-  for (const candidate of candidates) {
-    try {
-      accessSync(candidate, constants.X_OK);
-      return candidate;
-    } catch {}
-  }
-  throw bloodError(
-    'BLOODBROWSER_NOT_INSTALLED',
-    'blood-browser was not found; install it from https://bloodbrowser.context.dev/#install or set BLOOD_BROWSER_BIN'
-  );
 }
 
 export async function launchBloodBrowser(userDataDir, { binary = findBloodBrowser() } = {}) {

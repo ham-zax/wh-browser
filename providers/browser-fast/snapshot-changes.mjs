@@ -1,8 +1,9 @@
 // Describes how a page snapshot changed since the last one the caller received.
-// Returns null when the full snapshot is the better reply.
+// Returns null when the full snapshot is the better reply. Lines in `onPage` that left the
+// snapshot were only scrolled out of view, so they are not reported as removed.
 const MAX_CELLS = 4_000_000;
 
-export function snapshotChanges(before, after) {
+export function snapshotChanges(before, after, onPage = '') {
   if (before === after) return '';
   const a = before.split('\n');
   const b = after.split('\n');
@@ -26,6 +27,7 @@ export function snapshotChanges(before, after) {
     }
   }
 
+  const scrolledAway = new Set(onPage.split('\n'));
   const out = [];
   let context = start > 0 ? a[start - 1] : undefined; // Unchanged line above the next change.
   const change = (mark, line) => {
@@ -41,7 +43,7 @@ export function snapshotChanges(before, after) {
       i += 1;
       j += 1;
     } else if (j >= columns || (i < rows && lengths[(i + 1) * width + j] >= lengths[i * width + j + 1])) {
-      change('-', a[start + i]);
+      if (!scrolledAway.has(a[start + i])) change('-', a[start + i]);
       i += 1;
     } else {
       change('+', b[start + j]);

@@ -8,7 +8,7 @@
 //        wh-browser profile list|add|remove ...        (manage CloakBrowser profiles)
 //        wh-browser proxy set <profile> <url|off>      (set or clear profile proxy)
 //        wh-browser open|login [--windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]
-//        wh-browser read [profile] <url>               (page text; Blood Browser first, then the default browser)
+//        wh-browser read [--full] [--links] [--browser] [profile] <url>  (page text; picks the fastest way that works)
 //        wh-browser view [--profile NAME] [tab]        (live window for a Blood Browser tab)
 //        wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]
 //        wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--from-backend ...] [--url URL] [--close-source] [--swap]
@@ -592,6 +592,7 @@ async function handleOpenCommand(args) {
     active_tab: page.active_tab,
     url: page.origin,
     tabs: page.tabs?.length ?? 0,
+    ...(page.partial ? { partial: page.partial } : {}),
     ...snapshot,
   }, null, 2));
 }
@@ -613,7 +614,7 @@ async function fastTool(name, args) {
 async function openPage({ target, backend, profile, url }) {
   await ensure("fast");
   const state = await fastTool("observe", {
-    browser_target: target, browser_backend: backend, ...(profile ? { browser_profile: profile } : {}),
+    ...(url ? { scope: "none" } : {}), browser_target: target, browser_backend: backend, ...(profile ? { browser_profile: profile } : {}),
   });
   if (!url) return state;
   const run = await fastTool("execute", {
@@ -639,25 +640,34 @@ function clip(text, key, tab) {
   return {
     [key]: text.slice(0, end > 0 ? end : MAX_REPLY_CHARS),
     truncated: `showing ${end > 0 ? end : MAX_REPLY_CHARS} of ${text.length} characters; ` + (key === "snapshot"
-      ? `run: wh-browser fast observe '{"tab":"${tab}"}'`
-      : `run: wh-browser fast inspect '{"tab":"${tab}","kind":"eval","expression":"document.body.innerText"}'`),
+      ? `run: wh-browser fast observe '{"tab":"${tab}","area":"page"}'`
+      : "add --full for all of it"),
   };
 }
 
-const PAGE_TEXT = `(() => {
+const pageText = (links) => `(() => {
   const main = document.querySelector("main, [role=main]");
-  const text = (main && main.innerText.trim().length > 200 ? main : document.body)?.innerText ?? "";
+  const root = main && main.innerText.trim().length > 200 ? main : document.body;
+  let text = root?.innerText ?? "";
+  if (${links}) {
+    const seen = new Set();
+    for (const a of root?.querySelectorAll("a[href]") ?? []) {
+      const name = a.innerText.trim().replace(/\\s+/g, " ");
+      if (name) seen.add("- [" + name + "](" + a.href + ")");
+    }
+    text += "\\n\\nLinks:\\n" + [...seen].join("\\n");
+  }
   return { url: location.href, title: document.title, text: text.replace(/\\n\\s*\\n\\s*\\n/g, "\\n\\n").trim() };
 })()`;
 
-async function readTab(tab) {
+async function readTab(tab, links) {
   const inspect = async (kind, extra) => (await fastTool("inspect", { tab, kind, ...extra })).result;
   let page;
   // Script-built pages can be empty just after load, so let a short page settle.
   for (const wait of [0, 1000, 2000]) {
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
     const previous = page?.text;
-    page = (await inspect("eval", { expression: PAGE_TEXT })).result;
+    page = (await inspect("eval", { expression: pageText(links) })).result;
     if (page.text.length >= 100 || (page.text && page.text === previous)) break;
   }
   const { requests = [] } = await inspect("network", { filter: page.url.split(/[?#]/)[0] });
@@ -678,38 +688,96 @@ function unreadableReason({ authGate, status, text }) {
   return null;
 }
 
-async function handleReadCommand(args) {
-  const url = args.pop();
-  const [profile, ...extra] = args;
-  if (!/^https?:\/\//i.test(url || "") || extra.length) throw new Error("usage: wh-browser read [profile] <http(s) url>");
-  if (profile) validProfileName(profile);
-  let fallbackReason;
-  for (const backend of ["bloodbrowser", defaultBackend()]) {
-    const last = backend !== "bloodbrowser";
-    let tab;
-    let reason;
+const BLOCKED_TITLE = /^(just a moment|verify you are human|attention required)/i;
+const LOGIN_PATH = /^\/(?:auth\/)?(?:login|sign-in|signin)(?:\/|$)/i;
+
+// Reads a public page with one Blood Browser command, without opening a tab.
+async function readDirectly(binary, url, { scripts, links }) {
+  const limit = scripts ? 8000 : 5000;
+  const child = spawn(binary, [
+    "markdown", "--json", "--main-only", "--prefer-markdown", "--no-images", ...(links ? [] : ["--no-links"]),
+    "--block", "image,font,media", "--timeout-ms", String(limit), ...(scripts ? [] : ["--no-js"]), url,
+    // Heavy pages can overrun Blood Browser's own limit, so end it from here as well.
+  ], { stdio: ["ignore", "pipe", "pipe"], timeout: limit + 500, killSignal: "SIGKILL" });
+  let out = "";
+  let errors = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => { out += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { errors += chunk; });
+  const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  if (child.killed) throw new Error("the page took too long");
+  if (code !== 0) throw new Error(errors.trim().split("\n")[0] || `blood-browser exited with ${code}`);
+  const page = JSON.parse(out);
+  const authGate = BLOCKED_TITLE.test(page.title) ? "HUMAN_CHECK_REQUIRED"
+    : LOGIN_PATH.test(new URL(page.url).pathname) ? "LOGIN_REQUIRED" : null;
+  return { url: page.url, title: page.title, status: page.status, text: page.content.trim(), authGate };
+}
+
+// Less text than this may be an empty shell that page scripts or a full browser would fill.
+const MIN_TEXT = { withoutScripts: 1000, withScripts: 100 };
+
+async function readWithoutBrowser(url, options) {
+  const { findBloodBrowser } = await import(`${P}/browser-fast/find-blood-browser.mjs`);
+  const binary = findBloodBrowser();
+  for (const scripts of [false, true]) {
+    let page;
     try {
-      const opened = await openPage({ target: "linux", backend, profile, url });
-      tab = opened.active_tab;
-      const page = await readTab(tab);
-      reason = unreadableReason(page);
-      if (!reason || last) {
-        console.log(JSON.stringify({
-          backend, profile: opened.browser_profile,
-          ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
-          ...(reason ? { problem: reason } : {}),
-          active_tab: tab, url: page.url, title: page.title,
-          ...clip(page.text, "text", tab),
-        }, null, 2));
-        return;
-      }
+      page = await readDirectly(binary, url, { ...options, scripts });
     } catch (error) {
-      if (last) throw error;
-      tab ??= error.tab;
-      reason = error.message.split("\n")[0].slice(0, 300);
+      if (scripts) throw error;
+      continue;
     }
-    fallbackReason = `Blood Browser: ${reason}`;
-    if (tab) await fastTool("execute", { tab, actions: [{ op: "tab_close", tab }], final_state: "none" }).catch(() => {});
+    // A missing page stays missing in every browser.
+    if ([404, 410].includes(page.status)) return page;
+    const reason = unreadableReason(page);
+    if (!reason && page.text.length >= (scripts ? MIN_TEXT.withScripts : MIN_TEXT.withoutScripts)) return page;
+    if (scripts) throw new Error(reason || "the page was almost empty");
+  }
+}
+
+async function closeReadTab(tab) {
+  const run = (action) => fastTool("execute", { tab, actions: [action], final_state: "none" }).catch(() => ({}));
+  // The last tab of a browser cannot close, so leave it blank for the next caller.
+  if ((await run({ op: "tab_close", tab })).outcome !== "completed") await run({ op: "navigate", url: "about:blank" });
+}
+
+async function handleReadCommand(args) {
+  const flags = new Set(args.filter((arg) => arg.startsWith("--")));
+  const positional = args.filter((arg) => !arg.startsWith("--"));
+  const url = positional.pop();
+  const [profile, ...extra] = positional;
+  const known = ["--full", "--links", "--browser"];
+  if (!/^https?:\/\//i.test(url || "") || extra.length || [...flags].some((flag) => !known.includes(flag))) {
+    throw new Error("usage: wh-browser read [--full] [--links] [--browser] [profile] <http(s) url>");
+  }
+  if (profile) validProfileName(profile);
+  const print = (details, page) => console.log(JSON.stringify({
+    ...details, url: page.url, title: page.title,
+    ...(page.status >= 400 ? { status: page.status } : {}),
+    ...(flags.has("--full") ? { text: page.text } : clip(page.text, "text")),
+  }, null, 2));
+
+  let fallback = {};
+  // A named profile is there for its sign-ins, which only a real browser has.
+  if (!profile && !flags.has("--browser")) {
+    try {
+      return print({ backend: "bloodbrowser" }, await readWithoutBrowser(url, { links: flags.has("--links") }));
+    } catch (error) {
+      fallback = { fallback_reason: `Blood Browser: ${error.message.split("\n")[0].slice(0, 300)}` };
+    }
+  }
+  const backend = defaultBackend();
+  let tab;
+  try {
+    const opened = await openPage({ target: "linux", backend, profile, url });
+    tab = opened.active_tab;
+    const page = await readTab(tab, flags.has("--links"));
+    const problem = unreadableReason(page);
+    print({ backend, profile: opened.browser_profile, ...fallback, ...(problem ? { problem, active_tab: tab } : {}) }, page);
+    if (!problem) await closeReadTab(tab);
+  } catch (error) {
+    if (tab ?? error.tab) await closeReadTab(tab ?? error.tab);
+    if (fallback.fallback_reason) error.message += ` (${fallback.fallback_reason})`;
+    throw error;
   }
 }
 
@@ -958,7 +1026,7 @@ async function main() {
     return;
   }
   if (!servers[tier] || !cmd) {
-    console.error("usage: wh-browser <fast|devtools|daily> <tools|schema <tool>|stop|<tool> [json|-]> | status | profile ... | proxy ... | open [profile] [url] | read [profile] <url> | view [tab]");
+    console.error("usage: wh-browser <fast|devtools|daily> <tools|schema <tool>|stop|<tool> [json|-]> | status | profile ... | proxy ... | open [profile] [url] | read [--full] [--links] [--browser] [profile] <url> | view [tab]");
     process.exit(2);
   }
   await ensure(tier);
@@ -982,7 +1050,7 @@ async function main() {
       if (!out && r.result.structuredContent) out = JSON.stringify(r.result.structuredContent);
     }
   }
-  process.stdout.write(out + "\n");
-  process.exit(code);
+  // Exit only once a pipe has taken the whole reply; it holds 64 KB at a time.
+  process.stdout.write(out + "\n", () => process.exit(code));
 }
 main().catch((e) => { console.error(e.message); process.exit(1); });

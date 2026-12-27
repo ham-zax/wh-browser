@@ -1042,15 +1042,11 @@ test('observe explicitly rebinds the current target and attaches bounded site me
           ] } }]
         };
       }
-      if (calls.length === 2) {
-        assert.deepEqual(commands, [['tab', 'TARGET-STABLE-ABC']]);
-        return { exitCode: 0, items: [{ success: true, result: { tabId: 't2', targetId: 'TARGET-STABLE-ABC' } }] };
-      }
-      assert.deepEqual(commands[0][0], 'snapshot');
-      assert.deepEqual(commands[1], ['tab', 'list']);
+      assert.deepEqual(commands, [['tab', 'TARGET-STABLE-ABC'], ['snapshot', '-i'], ['tab', 'list']]);
       return {
         exitCode: 0,
         items: [
+          { success: true, result: { tabId: 't2', targetId: 'TARGET-STABLE-ABC' } },
           { success: true, result: { origin: 'https://example.test/', snapshot: '- button "Apply" [ref=e1]', refs: { e1: { role: 'button', name: 'Apply' } } } },
           { success: true, result: { tabs: [
             { active: true, tabId: 't2', targetId: 'TARGET-STABLE-ABC', title: 'Example', url: 'https://example.test/' }
@@ -1067,7 +1063,7 @@ test('observe explicitly rebinds the current target and attaches bounded site me
   assert.equal(observed.memory.host, 'example.test');
   assert.deepEqual(observed.memory.matches.map(item => [item.kind, item.key]), [['site', 'example.test']]);
   assert.match(observed.memory.matches[0].content, /do not replay an unknown submit/);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
 });
 
 test('execute follows exactly one target opened by a click before later actions', async () => {

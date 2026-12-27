@@ -35,6 +35,8 @@ import {
   readTargetInfo
 } from './target-info.mjs';
 import { snapshotChanges } from './snapshot-changes.mjs';
+import { offscreenRefs, snapshotRefs, visibleSnapshot } from './visible-snapshot.mjs';
+import { agentBrowserCommand } from './agent-browser-command.mjs';
 import { readExternalCdpPages, closeExternalOwnedPage } from './external-pinned-session.mjs';
 import targetProbe from './windows-page-watch.cjs';
 
@@ -46,7 +48,7 @@ const DIR = path.dirname(fileURLToPath(import.meta.url));
 const MANAGED_LINUX_BACKENDS = new Set(['cloakbrowser', 'patchright', 'bloodbrowser']);
 const WH_BROWSER_CLI = path.resolve(DIR, '..', '..', 'scripts', 'wh-browser.cjs');
 const SHARED_DAEMON_CALL_TIMEOUT_MS = 15 * 60 * 1000;
-const AGENT_BROWSER_JS = path.join(DIR, 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
+const AGENT_BROWSER_ROOT = path.join(DIR, 'node_modules', 'agent-browser');
 const WINDOWS_AGENT_BROWSER_BIN_DIR = path.join(DIR, 'node_modules', '@agent-browser', 'cli-win32-x64-msvc', 'bin');
 const WINDOWS_AGENT_BROWSER_SOURCE = path.join(WINDOWS_AGENT_BROWSER_BIN_DIR, 'agent-browser.exe');
 const WINDOWS_AGENT_BROWSER_LEGACY_BIN_SOURCE = path.join(WINDOWS_AGENT_BROWSER_BIN_DIR, 'agent-browser-win32-x64.exe');
@@ -54,6 +56,11 @@ const WINDOWS_AGENT_BROWSER_LEGACY_SOURCE = path.join(DIR, 'node_modules', 'agen
 const WINDOWS_RUNNER_SOURCE = path.join(DIR, 'windows-runner.cjs');
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_LAST_VIEWS = 64;
+// Longer interactive snapshots return only the part inside the browser window.
+const WHOLE_PAGE_CHARS = 8000;
+// Pages often react just after an action, so look again before reporting no change.
+const SETTLE_DELAYS_MS = [100, 200];
+const NO_SETTLE_OPS = new Set(['wait', 'tab_list']);
 const AGENT_BROWSER_MAX_OUTPUT_CHARS = 262144;
 const DEFAULT_BROWSER_ARTIFACTS_FILE = path.join(os.homedir(), '.config', 'mcp-dev-bridge', 'browser-artifacts.json');
 const DEFAULT_LINUX_CHROME_PROFILES_ROOT = path.join(
@@ -733,7 +740,7 @@ export class AgentBrowserRunner {
 
   async linuxAgentBatch(backend, commands, { bail = true, pin = true } = {}) {
     const session = backend.session;
-    const env = { ...this.env, AGENT_BROWSER_NO_XVFB: '1' };
+    const env = { ...this.env, AGENT_BROWSER_NO_XVFB: '1', AGENT_BROWSER_NO_VERSION_CHECK: '1' };
     if (backend.cdp !== undefined) {
       delete env.AGENT_BROWSER_EXECUTABLE_PATH;
       delete env.AGENT_BROWSER_PROFILE;
@@ -748,8 +755,9 @@ export class AgentBrowserRunner {
     }
     this.linuxSessions.set(session, env);
     const idleTimeout = backend.managed === true ? '0' : '1h';
+    const [command, ...launcher] = await agentBrowserCommand(AGENT_BROWSER_ROOT);
     const args = [
-      AGENT_BROWSER_JS,
+      ...launcher,
       '--session', session,
       ...(backend.cdp === undefined ? [] : ['--cdp', backend.cdp]),
       '--headed',
@@ -760,7 +768,7 @@ export class AgentBrowserRunner {
     ];
     if (bail) args.push('--bail');
     args.push('--json');
-    const result = await this.processRunner(process.execPath, args, {
+    const result = await this.processRunner(command, args, {
       env,
       input: JSON.stringify(commands),
       acceptNonZero: true
@@ -788,30 +796,29 @@ export class AgentBrowserRunner {
       || (op === 'mouse' && command?.[1] === 'wheel');
   }
 
-  async activeManagedPage(backend) {
-    const listed = await this.linuxAgentBatch(backend, [['tab', 'list']], { bail: true });
-    const item = listed.items[0];
+  // Finds the session's current page and runs the given commands on it in the same process.
+  async activeManagedPage(backend, commands = []) {
+    const listed = await this.linuxAgentBatch(backend, [['tab', 'list'], ...commands], { bail: true });
+    const [item, ...results] = listed.items;
     if (item?.success !== true) throw fastError('BROWSER_FAST_COMMAND_FAILED', item?.error || 'failed to inspect current tab');
     const tabs = item.result?.tabs ?? [];
     const active = tabs.find(tab => tab.active === true) ?? tabs[0];
     const targetId = active?.targetId ?? active?.tabId;
     if (!targetId) throw fastError('BROWSER_FAST_COMMAND_FAILED', 'browser has no active tab');
-    return this.managedRuntimeFor(backend.browser).pageForTarget(backend.profileName, targetId);
+    const page = await this.managedRuntimeFor(backend.browser).pageForTarget(backend.profileName, targetId);
+    return { page, results };
   }
 
   async managedRefBox(backend, ref) {
     const batch = await this.linuxAgentBatch(backend, [['get', 'box', ref]], { bail: true });
-    const item = batch.items[0];
+    return this.refBox(batch.items[0], ref);
+  }
+
+  refBox(item, ref) {
     if (item?.success !== true) return { error: item?.error || `could not resolve ${ref}` };
     const box = item.result ?? {};
     if (![box.x, box.y, box.width, box.height].every(Number.isFinite)) return { error: `invalid bounding box for ${ref}` };
     return { box };
-  }
-
-  async managedFocus(backend, ref) {
-    const batch = await this.linuxAgentBatch(backend, [['focus', ref]], { bail: true });
-    const item = batch.items[0];
-    return item?.success === true ? null : item?.error || `could not focus ${ref}`;
   }
 
   async managedCloakBrowserCommand(backend, command) {
@@ -819,17 +826,24 @@ export class AgentBrowserRunner {
     const humanize = backend.profile?.humanize === true;
     const fail = error => ({ command, success: false, error });
     const uncertain = error => ({ command, success: false, uncertain: true, error });
+    const lookups = op === 'drag'
+      ? [['get', 'box', command[1]], ['get', 'box', command[2]]]
+      : op === 'press' || op === 'mouse' ? [] : [['focus', command[1]]];
     let page;
+    let results;
     try {
-      page = await this.activeManagedPage(backend);
+      ({ page, results } = await this.activeManagedPage(backend, lookups));
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     }
 
+    const focusError = lookups[0]?.[0] === 'focus' && results[0]?.success !== true
+      ? results[0]?.error || `could not focus ${command[1]}`
+      : null;
+
     try {
       if (op === 'click' || op === 'hover') {
         const ref = command[1];
-        const focusError = await this.managedFocus(backend, ref);
         if (!focusError) {
           const focused = page.locator(':focus');
           if (await focused.count() === 1) {
@@ -848,9 +862,9 @@ export class AgentBrowserRunner {
       }
 
       if (op === 'drag') {
-        const source = await this.managedRefBox(backend, command[1]);
+        const source = this.refBox(results[0], command[1]);
         if (source.error) return fail(source.error);
-        const destination = await this.managedRefBox(backend, command[2]);
+        const destination = this.refBox(results[1], command[2]);
         if (destination.error) return fail(destination.error);
         const sourcePoint = managedTargetPoint(source.box, humanize);
         const destinationPoint = managedTargetPoint(destination.box, humanize);
@@ -897,7 +911,6 @@ export class AgentBrowserRunner {
 
       if (['fill', 'type', 'check', 'uncheck', 'select'].includes(op)) {
         const ref = command[1];
-        const focusError = await this.managedFocus(backend, ref);
         if (focusError) return fail(focusError);
         const focused = page.locator(':focus');
         if (op === 'fill') await focused.fill(command[2]);
@@ -1132,6 +1145,16 @@ export class AgentBrowserRunner {
     return targetProbe.readOnlyProbe(mode, targets, payload, signal ?? new AbortController().signal);
   }
 
+  // Null when this browser cannot say which refs are on screen without a new connection.
+  async offscreenRefs(target, { browserBackend, browserProfile }, tab, refs) {
+    if (target !== 'linux' || !MANAGED_LINUX_BACKENDS.has(browserBackend)) return null;
+    try {
+      return await offscreenRefs(await this.managedRuntimeFor(browserBackend).pageForTarget(browserProfile, tab), refs);
+    } catch {
+      return null; // The caller then returns the whole page.
+    }
+  }
+
   async withPages(target, { browserBackend, browserProfile }, tab, read) {
     const TARGET_IDENTIFY_TIMEOUT_MS = 3000;
     let endpoint;
@@ -1286,6 +1309,7 @@ export class AgentBrowserRunner {
             contextError: `TAB_CONTEXT_MISMATCH: requested ${requestedTab}, current ${currentTab ?? 'none'}; ${recovery}`
           };
         }
+        if (commands.length === 1 && commands[0][0] === 'tab' && commands[0][1] === 'list') return listing;
       } catch (error) {
         return { items: [], stderr: '', exitCode: 1, contextError: error instanceof Error ? error.message : String(error) };
       }
@@ -1317,8 +1341,9 @@ export class AgentBrowserRunner {
     const defaultOwned = [...this.externalDefaultOwned.values()];
     this.externalDefaultOwned.clear();
     this.externalDefaultInspected.clear();
-    await Promise.all(sessions.map(([session, env]) => this.processRunner(process.execPath, [
-      AGENT_BROWSER_JS,
+    const [command, ...launcher] = await agentBrowserCommand(AGENT_BROWSER_ROOT);
+    await Promise.all(sessions.map(([session, env]) => this.processRunner(command, [
+      ...launcher,
       '--session', session,
       'close'
     ], { env, acceptNonZero: true }).catch(() => {})));
@@ -1337,7 +1362,7 @@ function snapshotCommand(scope, includeUrls) {
   const command = ['snapshot'];
   if (scope === 'interactive') command.push('-i');
   else if (scope === 'compact') command.push('-c', '-d', '6');
-  else if (scope !== 'full') throw fastError('INVALID_ARGUMENT', `unknown observe scope: ${String(scope)}`);
+  else if (scope !== 'full' && scope !== 'none') throw fastError('INVALID_ARGUMENT', `unknown observe scope: ${String(scope)}`);
   if (includeUrls) command.push('-u');
   return command;
 }
@@ -1493,10 +1518,12 @@ export class FastBrowser {
     runner = new AgentBrowserRunner(),
     memoryRoot,
     artifactManifestPath = DEFAULT_BROWSER_ARTIFACTS_FILE,
-    defaultTarget = defaultBrowserTarget()
+    defaultTarget = defaultBrowserTarget(),
+    settleDelays = SETTLE_DELAYS_MS
   } = {}) {
     if (!runner || typeof runner.batch !== 'function') throw new TypeError('runner with batch() is required');
     this.runner = runner;
+    this.settleDelays = settleDelays;
     this.defaultTarget = defaultTarget;
     this.memoryRoot = memoryRoot;
     this.artifactManifestPath = artifactManifestPath;
@@ -1646,36 +1673,44 @@ export class FastBrowser {
     return { tab: args.tab, ...result };
   }
 
-  async observeUnlocked(target, { scope = 'interactive', include_urls = true, tab, browserBackend, browserProfile, sessionTab, changes = false } = {}) {
+  // sessionTab without tab means the caller has just used that session, so nothing needs selecting.
+  async observeUnlocked(target, { scope = 'interactive', include_urls = false, area = 'visible', tab, browserBackend, browserProfile, sessionTab, changes = false, settling = false } = {}) {
     let selectedTab = tab === undefined ? undefined : requiredString(tab, 'tab');
-    let alreadyActive = false;
     const runnerOptions = { browserBackend, browserProfile, sessionTab: sessionTab ?? selectedTab };
-    if (selectedTab === undefined) {
-      const listed = await this.listTabsUnlocked(target, runnerOptions);
-      if (listed.error) throw fastError('BROWSER_FAST_OBSERVE_FAILED', listed.error);
-      const tabs = listed.tabs;
-      const current = tabs.find(item => item.active === true) ?? tabs[0];
-      selectedTab = current?.targetId ?? current?.tabId;
-      if (!selectedTab) throw fastError('BROWSER_FAST_OBSERVE_FAILED', 'browser has no tab available');
-      alreadyActive = changes && current.active === true;
-      runnerOptions.sessionTab ??= selectedTab;
+    const look = [snapshotCommand(scope, include_urls), ['tab', 'list']];
+    const succeeded = result => !result.contextError && result.items.length > 0 && result.items.every(item => item?.success === true);
+    let batch;
+    if (selectedTab === undefined && sessionTab !== undefined) {
+      batch = await this.runner.batch(target, look, { bail: true, ...runnerOptions });
+      if (!succeeded(batch) || !batch.items[1]?.result?.tabs?.some(item => item.active === true)) batch = undefined;
     }
-    // Selecting a tab clears its refs, even when it is already the active one. After an
-    // action the tab was just verified, so keep the refs and report only what changed.
-    if (!alreadyActive) {
-      const selected = await this.runner.batch(target, [['tab', selectedTab]], { bail: true, ...runnerOptions });
-      if (selected.contextError) throw fastError('BROWSER_FAST_OBSERVE_FAILED', selected.contextError);
-      const selectedItem = selected.items[0];
-      if (selectedItem?.success !== true) throw fastError('BROWSER_FAST_OBSERVE_FAILED', selectedItem?.error || `failed to select tab ${selectedTab}`);
+    if (!batch) {
+      if (selectedTab === undefined) {
+        const listed = await this.listTabsUnlocked(target, runnerOptions);
+        if (listed.error) throw fastError('BROWSER_FAST_OBSERVE_FAILED', listed.error);
+        const current = listed.tabs.find(item => item.active === true) ?? listed.tabs[0];
+        selectedTab = current?.targetId ?? current?.tabId;
+        if (!selectedTab) throw fastError('BROWSER_FAST_OBSERVE_FAILED', 'browser has no tab available');
+        runnerOptions.sessionTab ??= selectedTab;
+      }
+      const commands = [['tab', selectedTab], ...(scope === 'none' ? [] : look)];
+      batch = await this.runner.batch(target, commands, { bail: true, ...runnerOptions });
+      if (batch.contextError) throw fastError('BROWSER_FAST_OBSERVE_FAILED', batch.contextError);
+      if (batch.items[0]?.success !== true) throw fastError('BROWSER_FAST_OBSERVE_FAILED', batch.items[0]?.error || `failed to select tab ${selectedTab}`);
+      if (!succeeded(batch)) {
+        const failed = batch.items.find(item => item?.success !== true);
+        throw fastError('BROWSER_FAST_OBSERVE_FAILED', failed?.error || 'observe command failed');
+      }
+      batch.items = batch.items.slice(1);
     }
-
-    const commands = [snapshotCommand(scope, include_urls), ['tab', 'list']];
-    const batch = await this.runner.batch(target, commands, { bail: true, ...runnerOptions });
-    if (batch.contextError) throw fastError('BROWSER_FAST_OBSERVE_FAILED', batch.contextError);
     const { items } = batch;
-    if (items.some(item => item?.success !== true)) {
-      const failed = items.find(item => item?.success !== true);
-      throw fastError('BROWSER_FAST_OBSERVE_FAILED', failed?.error || 'observe command failed');
+    const selected = {
+      browserBackend: batch.browserBackend ?? browserBackend ?? (target === 'windows' ? 'chrome' : null),
+      browserProfile: batch.browserProfile ?? browserProfile ?? null
+    };
+    if (scope === 'none') {
+      this.tabBindings.bind(selectedTab, { target, ...selected });
+      return { browser_target: target, browser_backend: selected.browserBackend, browser_profile: selected.browserProfile, active_tab: selectedTab };
     }
     const snapshotItem = items[0]?.result ?? {};
     const tabItem = items[1]?.result ?? {};
@@ -1688,33 +1723,45 @@ export class FastBrowser {
     }));
     const origin = snapshotItem.origin ?? tabs.find(item => item.active)?.url ?? null;
     const memory = await resolveBrowserMemory(origin, { root: this.memoryRoot });
-    const resolvedBackend = batch.browserBackend ?? browserBackend ?? (target === 'windows' ? 'chrome' : null);
-    const resolvedProfile = batch.browserProfile ?? browserProfile ?? null;
+    const { browserBackend: resolvedBackend, browserProfile: resolvedProfile } = selected;
     const activeTab = tabs.find(item => item.active)?.tab_id ?? null;
     this.tabBindings.bindMany(
       [activeTab, ...tabs.map(item => item.tab_id)].filter(Boolean),
       { target, browserBackend: resolvedBackend, browserProfile: resolvedProfile }
     );
     // Every ref, role and name is already in the snapshot text.
-    const snapshot = snapshotItem.snapshot ?? '';
+    const page = snapshotItem.snapshot ?? '';
     const previous = this.lastViews.get(activeTab);
-    const diff = changes && previous && previous.scope === scope && previous.include_urls === include_urls
-      ? snapshotChanges(previous.snapshot, snapshot)
+    let snapshot = page;
+    let partial;
+    // While settling, an unchanged page needs no second layout read.
+    if (settling && previous?.page === page) ({ snapshot, partial } = previous);
+    else if (area === 'visible' && scope === 'interactive' && activeTab && page.length > WHOLE_PAGE_CHARS) {
+      const offscreen = await this.runner.offscreenRefs?.(target, selected, activeTab, snapshotRefs(page, snapshotItem.refs));
+      if (offscreen?.size > 0) {
+        const visible = visibleSnapshot(page, offscreen);
+        snapshot = visible.text;
+        partial = `on-screen part only, ${visible.shown} of ${visible.total} lines; scroll, or observe with area "page" for the rest`;
+      }
+    }
+    const diff = changes && previous && previous.scope === scope && previous.include_urls === include_urls && previous.area === area
+      ? snapshotChanges(previous.snapshot, snapshot, partial ? page : '')
       : null;
+    const tabsKey = JSON.stringify(tabs);
+    const memoryKey = JSON.stringify(memory);
     if (activeTab) {
       this.lastViews.delete(activeTab);
-      this.lastViews.set(activeTab, { scope, include_urls, snapshot });
+      this.lastViews.set(activeTab, { scope, include_urls, area, snapshot, partial, page, tabsKey, memoryKey });
       if (this.lastViews.size > MAX_LAST_VIEWS) this.lastViews.delete(this.lastViews.keys().next().value);
     }
+    const reply = { browser_target: target, browser_backend: resolvedBackend, browser_profile: resolvedProfile, active_tab: activeTab, origin };
+    if (diff === null) return { ...reply, snapshot, ...(partial ? { partial } : {}), tabs, memory };
     return {
-      browser_target: target,
-      browser_backend: resolvedBackend,
-      browser_profile: resolvedProfile,
-      active_tab: activeTab,
-      origin,
-      ...(diff === null ? { snapshot } : { changes: diff }),
-      tabs,
-      memory
+      ...reply,
+      changes: diff,
+      ...(diff === '' && previous.page !== page ? { offscreen_changed: true } : {}),
+      ...(previous.tabsKey === tabsKey ? {} : { tabs }),
+      ...(previous.memoryKey === memoryKey ? {} : { memory })
     };
   }
 
@@ -1728,7 +1775,7 @@ export class FastBrowser {
     return await this.runner.resolveSelection(target, selection);
   }
 
-  async observe({ browser_target, browser_backend, browser_profile, scope = 'interactive', include_urls = true, tab } = {}) {
+  async observe({ browser_target, browser_backend, browser_profile, scope = 'interactive', include_urls, area = 'visible', tab } = {}) {
     const requestedTab = tab === undefined ? undefined : requiredString(tab, 'tab');
     const { target, requested } = this.resolveBoundCallSelectors({
       browser_target,
@@ -1737,7 +1784,8 @@ export class FastBrowser {
       tab: requestedTab
     });
     const selection = await this.resolvedSelection(target, requested);
-    if (scope === 'tabs') return this.inventory(target, selection, include_urls);
+    if (!['visible', 'page'].includes(area)) throw fastError('INVALID_ARGUMENT', `unknown observe area: ${String(area)}`);
+    if (scope === 'tabs') return this.inventory(target, selection, include_urls ?? true);
     let prepared;
     try {
       prepared = typeof this.runner.prepareObservation === 'function'
@@ -1752,6 +1800,7 @@ export class FastBrowser {
     return this.withTargetLock(key, () => this.observeUnlocked(target, {
       scope,
       include_urls,
+      area,
       tab: selectedTab,
       browserBackend: prepared.browserBackend,
       browserProfile: prepared.browserProfile,
@@ -1931,12 +1980,22 @@ export class FastBrowser {
           if (!['changes', 'interactive', 'compact', 'full'].includes(final_state)) throw fastError('INVALID_ARGUMENT', `unknown final_state: ${String(final_state)}`);
           const changes = final_state === 'changes';
           const view = changes ? this.lastViews.get(sessionSelection.sessionTab) : undefined;
-          finalState = await this.observeUnlocked(target, {
+          const look = extra => this.observeUnlocked(target, {
+            ...extra,
             scope: changes ? view?.scope ?? 'interactive' : final_state,
-            include_urls: view?.include_urls ?? true,
+            include_urls: view?.include_urls,
+            area: view?.area,
             changes,
             ...sessionSelection
           });
+          finalState = await look();
+          if (completedCount > 0 && !NO_SETTLE_OPS.has(actions.at(-1).op)) {
+            for (const ms of this.settleDelays) {
+              if (finalState.changes !== '' || finalState.offscreen_changed) break;
+              await localDelay(ms);
+              finalState = await look({ settling: true });
+            }
+          }
         } catch (error) {
           finalStateError = error instanceof Error ? error.message : String(error);
         }
@@ -2134,8 +2193,9 @@ export function createBrowserFastServer({ browser } = {}) {
           browser_target: { type: 'string', enum: ['windows', 'linux'], description: `Omit for this host's default (currently "${resolvedDefaultTarget}"). Use "linux" or "windows" with chrome, patchright, or cloakbrowser; bloodbrowser is Linux only.` },
           browser_backend: { type: 'string', enum: BROWSER_BACKENDS, description: 'Select Chrome, Patchright (stealth Chrome without session limits), CloakBrowser, or Blood Browser (Linux only: an experimental headless non-Chromium engine for public pages; no stealth, media or sign-ins). Omit for the host default; on Linux, set explicitly whenever browser_profile is set (chrome, patchright and bloodbrowser auto-create named profiles; cloakbrowser uses pre-defined profiles). On Windows, patchright and cloakbrowser share the same named profile directory and can swap cleanly.' },
           browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows patchright and cloakbrowser share %LOCALAPPDATA%\\mcp-dev-bridge\\cloakbrowser\\profiles\\<name> so one profile can swap between both.' },
-          scope: { type: 'string', enum: ['interactive', 'compact', 'full', 'tabs'], default: 'interactive' },
-          include_urls: { type: 'boolean', default: true },
+          scope: { type: 'string', enum: ['interactive', 'compact', 'full', 'tabs', 'none'], default: 'interactive', description: 'interactive lists controls, compact and full add page text, tabs only lists tabs, none only claims a tab and returns its ID.' },
+          area: { type: 'string', enum: ['visible', 'page'], default: 'visible', description: 'A long interactive snapshot on managed Linux browsers returns only what is on screen, and partial says how much. Use page for all of it.' },
+          include_urls: { type: 'boolean', description: 'Include link addresses. Off by default for snapshots, on for scope tabs.' },
           tab: { type: 'string', minLength: 1, description: 'Optional stable tab ID or CDP target ID to continue/select before observing. For managed Linux Patchright, CloakBrowser or Blood Browser, omit it to allocate an independent workspace; reuse the returned active_tab on later observations for the same task.' }
         },
         additionalProperties: false
@@ -2154,7 +2214,7 @@ export function createBrowserFastServer({ browser } = {}) {
           tab: { type: 'string', minLength: 1, description: 'Required tab ID from the latest observe result. Execution validates that the pinned Agent Browser session is still on this exact tab and fails closed on mismatch; it does not switch tabs.' },
           actions: { type: 'array', items: ACTION_SCHEMA, minItems: 1, maxItems: 64 },
           stop_on_error: { type: 'boolean', default: true, description: 'Stop at the first failed action. The executor never retries actions automatically.' },
-          final_state: { type: 'string', enum: ['changes', 'none', 'interactive', 'compact', 'full'], default: 'changes', description: 'changes returns only snapshot lines added (+) or removed (-) since this tab was last returned, each group under one unchanged line; an empty string means nothing changed, and earlier refs on unchanged lines stay valid. It returns a full snapshot instead for a new page or a large change. The other values always return a full snapshot, or none.' }
+          final_state: { type: 'string', enum: ['changes', 'none', 'interactive', 'compact', 'full'], default: 'changes', description: 'changes returns only snapshot lines added (+) or removed (-) since this tab was last returned, each group under one unchanged line; an empty string means nothing on screen changed within about 300 ms, and earlier refs on unchanged lines stay valid. tabs and memory appear only when they changed. It returns a full snapshot instead for a new page or a large change. The other values always return a full snapshot, or none.' }
         },
         required: ['tab', 'actions'],
         additionalProperties: false

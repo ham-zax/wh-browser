@@ -57,8 +57,9 @@ For a new page, `wh-browser open <url>` does steps 1 and 2 in one call.
    `destination` accept only a ref from the latest observe or `final_state`. Fail-fast, never
    retries.
    By default `final_state.changes` holds only the snapshot lines added (`+`) or removed (`-`)
-   since that tab was last returned. An empty string means nothing had changed yet, so use
-   `watch` for slow updates. Refs on unchanged lines stay valid. A new page or a large change
+   since that tab was last returned. An empty string means nothing on screen changed within
+   about 300 ms, so use `watch` for slower updates. `offscreen_changed` means something did
+   change elsewhere on the page. `tabs` and `memory` appear only when they changed. Refs on unchanged lines stay valid. A new page or a large change
    returns a full `final_state.snapshot` instead. To force one, set `"final_state":"interactive"`,
    for example when another agent also uses the tab.
 4. Re-`observe` with `"tab"` when refs are stale. Use `inspect` on the same `"tab"` for `console`, `errors`, `network`, `eval`, `vitals`, or `screenshot`. `vitals` reloads the page, so unsaved input is lost and refs go stale. Finish with
