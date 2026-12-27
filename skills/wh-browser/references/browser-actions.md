@@ -53,7 +53,7 @@ wh-browser fast watch '{"tab":"TAB","selector":"[data-state=complete]","extract_
 3. `execute` with that `tab` and up to 64 `actions`. See **Action fields** below. Within the same daemon/MCP server session, `execute` and `inspect` inherit `browser_target`/`browser_backend`/`browser_profile` from the observed `tab` if omitted (explicit conflicting selectors fail closed). `target` and
    `destination` accept only a ref from the latest observe or `final_state`. Fail-fast, never
    retries.
-4. Re-`observe` with `"tab"` when refs are stale. Use `inspect` on the same `"tab"` for `console`, `errors`, `network`, `eval`, `vitals`, or `screenshot`. Finish with
+4. Re-`observe` with `"tab"` when refs are stale. Use `inspect` on the same `"tab"` for `console`, `errors`, `network`, `eval`, `vitals`, or `screenshot`. `vitals` reloads the page, so unsaved input is lost and refs go stale. Finish with
    `{"op":"tab_close","tab":"<tab>"}` on each tab you own. The last remaining tab cannot
    close (`Cannot close the last Linux tab`); leave it blank.
 

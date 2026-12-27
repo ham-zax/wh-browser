@@ -1992,7 +1992,7 @@ export class FastBrowser {
         break;
       }
       case 'vitals':
-        command = ['vitals', '--json'];
+        command = ['vitals'];
         break;
       case 'screenshot': {
         const rawPath = outputPath === undefined
@@ -2122,7 +2122,7 @@ export function createBrowserFastServer({ browser } = {}) {
     },
     {
       name: 'inspect',
-      description: 'Run compact diagnostics on the observed tab without starting a separate DevTools child: health (readiness and login or verification hints), console logs, page errors, network requests, JavaScript eval, Core Web Vitals, or screenshots saved to a file path.',
+      description: 'Run compact diagnostics on the observed tab without starting a separate DevTools child: health (readiness and login or verification hints), console logs, page errors, network requests, JavaScript eval, Core Web Vitals (reloads the page, so unsaved input is lost), or screenshots saved to a file path.',
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       inputSchema: {
         type: 'object',

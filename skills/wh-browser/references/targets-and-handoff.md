@@ -30,6 +30,7 @@ wh-browser open --backend bloodbrowser https://example.com
 - Layout can differ from Chrome, so do visual checks in Patchright. Audio and
   video do not play, and sites that block automation will block it.
 - If a page is blank or incomplete, retry it in Patchright before calling the site broken.
+- `inspect` with `vitals` runs but can return empty metrics. Measure in Patchright.
 - There is no window. Humanized input, proxies, `swap`, `handoff` and Windows are
   not supported.
 - Profiles live under `$XDG_STATE_HOME/mcp-dev-bridge/bloodbrowser/profiles`.

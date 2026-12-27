@@ -1795,3 +1795,19 @@ test('Windows probes recover empty-stdout vsock failures without replaying eval'
   await assert.rejects(runner.windowsReadOnlyProbe(selection, 'eval'), {code:'WINDOWS_INTEROP_FAILED'});
   await assert.rejects(runner.windowsReadOnlyProbe(selection, 'watch'), {code:'BROWSER_FAST_DOCUMENT_CHANGED'});
 });
+
+test('inspect vitals sends no global flag inside the batch', async () => {
+  let sent;
+  const browser = new FastBrowser({
+    runner: {
+      async batch(_target, commands) {
+        sent = commands;
+        return { items: [{ success: true, result: { fcp: 112 } }] };
+      }
+    }
+  });
+  const result = await browser.inspect({ browser_target: 'linux', browser_backend: 'chrome', tab: 'TAB', kind: 'vitals' });
+  // Agent Browser rejects --json here; the outer batch call already requests JSON.
+  assert.deepEqual(sent, [['vitals']]);
+  assert.equal(result.result.fcp, 112);
+});
