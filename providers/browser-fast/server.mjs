@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
+import packageJson from './package.json' with { type: 'json' };
 import daemonIdentity from '../../lib/daemon-identity.cjs';
 import { createStdioErrorReporter } from '../../lib/stdio-diagnostics.mjs';
 import { ensureWindowsChrome, isWindowsInteropError, readWindowsProfileEndpoint } from '../browser/windows-chrome-runtime.mjs';
@@ -36,7 +37,8 @@ import {
 import { readExternalCdpPages, closeExternalOwnedPage } from './external-pinned-session.mjs';
 import targetProbe from './windows-page-watch.cjs';
 
-export const AGENT_BROWSER_VERSION = '0.45.0';
+// Windows downloads its own binary, so it must follow the installed dependency.
+export const AGENT_BROWSER_VERSION = packageJson.dependencies['agent-browser'];
 export const DEFAULT_SESSION_PREFIX = 'mcp-browser-fast';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
