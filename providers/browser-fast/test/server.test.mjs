@@ -1815,3 +1815,17 @@ test('inspect vitals sends no global flag inside the batch', async () => {
   assert.deepEqual(sent, [['vitals']]);
   assert.equal(result.result.fcp, 112);
 });
+
+test('CloakBrowser without a profile uses x-main unless it is the configured browser', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'browser-fast-cloak-default-'));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
+  const configFile = path.join(root, 'browser-fast.json');
+  const resolved = async (linux, profiles = { 'x-main': {}, work: {} }) => {
+    await fs.writeFile(configFile, JSON.stringify({ version: 2, linux, cloakbrowser: { profiles } }));
+    return (await resolveLinuxBrowserBackend({ configFile, browser: 'cloakbrowser' })).profileName;
+  };
+  assert.equal(await resolved({ browser: 'patchright', profile: 'default' }), 'x-main');
+  assert.equal(await resolved({ browser: 'cloakbrowser', profile: 'work' }), 'work');
+  assert.equal(await resolved({ browser: 'patchright' }, { work: {} }), 'work'); // The only profile.
+  await assert.rejects(resolved({ browser: 'patchright' }, { a: {}, b: {} }), { code: 'BROWSER_FAST_CONFIG_INVALID' });
+});

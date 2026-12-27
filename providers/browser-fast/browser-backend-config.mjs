@@ -269,6 +269,7 @@ function resolveManagedCloakBrowser(config, requestedProfile) {
   if (profileName === undefined && isRecord(config.cloakbrowser?.profiles)) {
     const profiles = Object.keys(config.cloakbrowser.profiles);
     if (profiles.length === 1) [profileName] = profiles;
+    else if (profiles.includes('x-main')) profileName = 'x-main';
   }
   profileName = requiredProfileName(profileName, 'browser-fast CloakBrowser profile');
   if (!isRecord(config.cloakbrowser)) throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config cloakbrowser must be an object');
