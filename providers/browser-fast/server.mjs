@@ -60,7 +60,8 @@ const MAX_LAST_VIEWS = 64;
 const WHOLE_PAGE_CHARS = 8000;
 // Pages often react just after an action, so look again before reporting no change.
 const SETTLE_DELAYS_MS = [100, 200];
-const NO_SETTLE_OPS = new Set(['wait', 'tab_list']);
+// Hovers and scrolls do settle: menus and lazy content often appear late.
+const NO_SETTLE_OPS = new Set(['wait', 'tab_list', 'tab_close']);
 const AGENT_BROWSER_MAX_OUTPUT_CHARS = 262144;
 const DEFAULT_BROWSER_ARTIFACTS_FILE = path.join(os.homedir(), '.config', 'mcp-dev-bridge', 'browser-artifacts.json');
 const DEFAULT_LINUX_CHROME_PROFILES_ROOT = path.join(
@@ -1658,7 +1659,7 @@ export class FastBrowser {
       });
     } catch (error) {
       if (page?.isClosed() || String(error.code).endsWith('_TARGET_NOT_FOUND') || error.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
-        this.tabBindings.evict(tab);
+        this.forgetTab(tab);
         throw fastError('BROWSER_FAST_TAB_NOT_FOUND', 'tab closed or missing from the selected browser', error);
       }
       throw error;
@@ -1674,7 +1675,8 @@ export class FastBrowser {
   }
 
   // sessionTab without tab means the caller has just used that session, so nothing needs selecting.
-  async observeUnlocked(target, { scope = 'interactive', include_urls = false, area = 'visible', tab, browserBackend, browserProfile, sessionTab, changes = false, settling = false } = {}) {
+  // Changes are reported against `since`, the views the caller has already received.
+  async observeUnlocked(target, { scope = 'interactive', include_urls = false, area = 'visible', tab, browserBackend, browserProfile, sessionTab, changes = false, since = this.lastViews } = {}) {
     let selectedTab = tab === undefined ? undefined : requiredString(tab, 'tab');
     const runnerOptions = { browserBackend, browserProfile, sessionTab: sessionTab ?? selectedTab };
     const look = [snapshotCommand(scope, include_urls), ['tab', 'list']];
@@ -1731,12 +1733,10 @@ export class FastBrowser {
     );
     // Every ref, role and name is already in the snapshot text.
     const page = snapshotItem.snapshot ?? '';
-    const previous = this.lastViews.get(activeTab);
+    const previous = since.get(activeTab);
     let snapshot = page;
     let partial;
-    // While settling, an unchanged page needs no second layout read.
-    if (settling && previous?.page === page) ({ snapshot, partial } = previous);
-    else if (area === 'visible' && scope === 'interactive' && activeTab && page.length > WHOLE_PAGE_CHARS) {
+    if (area === 'visible' && scope === 'interactive' && activeTab && page.length > WHOLE_PAGE_CHARS) {
       const offscreen = await this.runner.offscreenRefs?.(target, selected, activeTab, snapshotRefs(page, snapshotItem.refs));
       if (offscreen?.size > 0) {
         const visible = visibleSnapshot(page, offscreen);
@@ -1751,7 +1751,7 @@ export class FastBrowser {
     const memoryKey = JSON.stringify(memory);
     if (activeTab) {
       this.lastViews.delete(activeTab);
-      this.lastViews.set(activeTab, { scope, include_urls, area, snapshot, partial, page, tabsKey, memoryKey });
+      this.lastViews.set(activeTab, { scope, include_urls, area, snapshot, page, tabsKey, memoryKey });
       if (this.lastViews.size > MAX_LAST_VIEWS) this.lastViews.delete(this.lastViews.keys().next().value);
     }
     const reply = { browser_target: target, browser_backend: resolvedBackend, browser_profile: resolvedProfile, active_tab: activeTab, origin };
@@ -1763,6 +1763,11 @@ export class FastBrowser {
       ...(previous.tabsKey === tabsKey ? {} : { tabs }),
       ...(previous.memoryKey === memoryKey ? {} : { memory })
     };
+  }
+
+  forgetTab(tab) {
+    this.tabBindings.evict(tab);
+    this.lastViews.delete(tab);
   }
 
   operationKey(target, { browserBackend, browserProfile, tab } = {}) {
@@ -1792,7 +1797,7 @@ export class FastBrowser {
         ? await this.runner.prepareObservation(target, { ...selection, tab: requestedTab })
         : { ...selection, tab: requestedTab };
     } catch (error) {
-      if (error?.code === 'BROWSER_FAST_TAB_NOT_FOUND' && requestedTab) this.tabBindings.evict(requestedTab);
+      if (error?.code === 'BROWSER_FAST_TAB_NOT_FOUND' && requestedTab) this.forgetTab(requestedTab);
       throw error;
     }
     const selectedTab = prepared.tab === undefined ? undefined : requiredString(prepared.tab, 'tab');
@@ -1838,7 +1843,7 @@ export class FastBrowser {
       const initial = await this.listTabsUnlocked(target, { tab: requestedTab, ...sessionSelection });
       if (initial.error) {
         if (/is no longer open/.test(initial.error)) {
-          this.tabBindings.evict(requestedTab);
+          this.forgetTab(requestedTab);
           this.runner.releaseTab?.(target, {
             browserBackend: selection.browserBackend,
             browserProfile: selection.browserProfile,
@@ -1954,7 +1959,7 @@ export class FastBrowser {
             }
           } else if (action.op === 'tab_close') {
             const closedTab = action.tab ?? requestedTab;
-            this.tabBindings.evict(closedTab);
+            this.forgetTab(closedTab);
             this.runner.releaseTab?.(target, { browserBackend: resolvedBackend, browserProfile: resolvedProfile, tab: closedTab });
           }
           return { index, op: action.op, status: 'completed', result: withoutLifecycle(item.result) };
@@ -1980,8 +1985,10 @@ export class FastBrowser {
           if (!['changes', 'interactive', 'compact', 'full'].includes(final_state)) throw fastError('INVALID_ARGUMENT', `unknown final_state: ${String(final_state)}`);
           const changes = final_state === 'changes';
           const view = changes ? this.lastViews.get(sessionSelection.sessionTab) : undefined;
-          const look = extra => this.observeUnlocked(target, {
-            ...extra,
+          // Every look compares with what the caller last saw, not with the look before it.
+          const since = new Map(this.lastViews);
+          const look = () => this.observeUnlocked(target, {
+            since,
             scope: changes ? view?.scope ?? 'interactive' : final_state,
             include_urls: view?.include_urls,
             area: view?.area,
@@ -1989,11 +1996,12 @@ export class FastBrowser {
             ...sessionSelection
           });
           finalState = await look();
-          if (completedCount > 0 && !NO_SETTLE_OPS.has(actions.at(-1).op)) {
+          const lastDone = steps.findLast(step => step.status === 'completed');
+          if (lastDone && !NO_SETTLE_OPS.has(lastDone.op)) {
             for (const ms of this.settleDelays) {
               if (finalState.changes !== '' || finalState.offscreen_changed) break;
               await localDelay(ms);
-              finalState = await look({ settling: true });
+              finalState = await look();
             }
           }
         } catch (error) {
@@ -2072,7 +2080,7 @@ export class FastBrowser {
             );
           } catch (error) {
             if (error?.code === 'BROWSER_FAST_TAB_NOT_FOUND') {
-              this.tabBindings.evict(requestedTab);
+              this.forgetTab(requestedTab);
             }
             throw error;
           }
@@ -2113,7 +2121,7 @@ export class FastBrowser {
       const batch = await this.runner.batch(target, [command], { bail: true, tab: requestedTab, ...sessionSelection });
       if (batch.contextError) {
         if (/is no longer open/.test(batch.contextError)) {
-          this.tabBindings.evict(requestedTab);
+          this.forgetTab(requestedTab);
           this.runner.releaseTab?.(target, {
             browserBackend: selection.browserBackend,
             browserProfile: selection.browserProfile,

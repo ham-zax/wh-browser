@@ -611,7 +611,7 @@ async function fastTool(name, args) {
 }
 
 // Claims a tab, navigates it and returns its state with an interactive snapshot.
-async function openPage({ target, backend, profile, url }) {
+async function openPage({ target, backend, profile, url, finalState = "interactive" }) {
   await ensure("fast");
   const state = await fastTool("observe", {
     ...(url ? { scope: "none" } : {}), browser_target: target, browser_backend: backend, ...(profile ? { browser_profile: profile } : {}),
@@ -623,13 +623,13 @@ async function openPage({ target, backend, profile, url }) {
     ...(state.browser_profile ? { browser_profile: state.browser_profile } : {}),
     tab: state.active_tab,
     actions: [{ op: "navigate", url }],
-    final_state: "interactive",
+    final_state: finalState,
   });
-  if (run.outcome !== "completed" || !run.final_state) {
+  if (run.outcome !== "completed" || (finalState !== "none" && !run.final_state)) {
     const reason = run.steps?.[0]?.error || run.transition_error || run.context_error || run.final_state_error || run.outcome;
     throw Object.assign(new Error(`could not open ${url}: ${reason}`), { tab: state.active_tab });
   }
-  return { ...run.final_state, browser_backend: state.browser_backend || backend };
+  return { ...(run.final_state || state), browser_backend: state.browser_backend || backend };
 }
 
 // Cuts long page content at a line break and says how to get the rest.
@@ -663,12 +663,15 @@ const pageText = (links) => `(() => {
 async function readTab(tab, links) {
   const inspect = async (kind, extra) => (await fastTool("inspect", { tab, kind, ...extra })).result;
   let page;
-  // Script-built pages can be empty just after load, so let a short page settle.
-  for (const wait of [0, 1000, 2000]) {
+  // Pages keep adding text just after load, and script-built ones can start empty.
+  // Read until the text stops changing, and give a nearly empty page longer.
+  let waited = 0;
+  for (const wait of [0, 250, 250, 500, 1000, 1000]) {
     if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    waited += wait;
     const previous = page?.text;
     page = (await inspect("eval", { expression: pageText(links) })).result;
-    if (page.text.length >= 100 || (page.text && page.text === previous)) break;
+    if (page.text && page.text === previous && (page.text.length >= 100 || waited >= 1000)) break;
   }
   const { requests = [] } = await inspect("network", { filter: page.url.split(/[?#]/)[0] });
   page.status = requests.findLast((item) => item.resourceType === "Document" && item.url === page.url.split("#")[0])?.status;
@@ -676,11 +679,13 @@ async function readTab(tab, links) {
   return page;
 }
 
+const BLOCKED_STATUS = [401, 403, 429, 503];
+
 // Why another browser might do better with this page, or null when it read fine.
 function unreadableReason({ authGate, status, text }) {
   if (authGate === "HUMAN_CHECK_REQUIRED") return "the site asked for a human check";
   if (authGate === "LOGIN_REQUIRED") return "the page needs a login";
-  if ([401, 403, 429, 503].includes(status)) return `the site answered HTTP ${status}`;
+  if (BLOCKED_STATUS.includes(status)) return `the site answered HTTP ${status}`;
   if (!text) return "the page was empty";
   if (text.length < 1000 && /(enable|requires?|turn on) javascript|browser (is )?(not supported|unsupported)|unsupported browser|access denied|unusual traffic|are you a robot/i.test(text)) {
     return "the site refused this browser";
@@ -689,6 +694,7 @@ function unreadableReason({ authGate, status, text }) {
 }
 
 const BLOCKED_TITLE = /^(just a moment|verify you are human|attention required)/i;
+const MAX_PAGE_CHARS = 32 * 1024 * 1024;
 const LOGIN_PATH = /^\/(?:auth\/)?(?:login|sign-in|signin)(?:\/|$)/i;
 
 // Reads a public page with one Blood Browser command, without opening a tab.
@@ -701,15 +707,20 @@ async function readDirectly(binary, url, { scripts, links }) {
   ], { stdio: ["ignore", "pipe", "pipe"], timeout: limit + 500, killSignal: "SIGKILL" });
   let out = "";
   let errors = "";
-  child.stdout.setEncoding("utf8").on("data", (chunk) => { out += chunk; });
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    if (out.length <= MAX_PAGE_CHARS) out += chunk;
+    else child.kill("SIGKILL");
+  });
   child.stderr.setEncoding("utf8").on("data", (chunk) => { errors += chunk; });
   const code = await new Promise((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+  if (out.length > MAX_PAGE_CHARS) throw new Error("the page was too large");
   if (child.killed) throw new Error("the page took too long");
   if (code !== 0) throw new Error(errors.trim().split("\n")[0] || `blood-browser exited with ${code}`);
   const page = JSON.parse(out);
+  page.url ||= url;
   const authGate = BLOCKED_TITLE.test(page.title) ? "HUMAN_CHECK_REQUIRED"
     : LOGIN_PATH.test(new URL(page.url).pathname) ? "LOGIN_REQUIRED" : null;
-  return { url: page.url, title: page.title, status: page.status, text: page.content.trim(), authGate };
+  return { url: page.url, title: page.title, status: page.status, text: (page.content ?? "").trim(), authGate };
 }
 
 // Less text than this may be an empty shell that page scripts or a full browser would fill.
@@ -719,18 +730,13 @@ async function readWithoutBrowser(url, options) {
   const { findBloodBrowser } = await import(`${P}/browser-fast/find-blood-browser.mjs`);
   const binary = findBloodBrowser();
   for (const scripts of [false, true]) {
-    let page;
-    try {
-      page = await readDirectly(binary, url, { ...options, scripts });
-    } catch (error) {
-      if (scripts) throw error;
-      continue;
-    }
+    // A failed load or a block would only repeat with scripts, so both go to the real browser.
+    const page = await readDirectly(binary, url, { ...options, scripts });
     // A missing page stays missing in every browser.
     if ([404, 410].includes(page.status)) return page;
     const reason = unreadableReason(page);
     if (!reason && page.text.length >= (scripts ? MIN_TEXT.withScripts : MIN_TEXT.withoutScripts)) return page;
-    if (scripts) throw new Error(reason || "the page was almost empty");
+    if (scripts || page.authGate || BLOCKED_STATUS.includes(page.status)) throw new Error(reason || "the page was almost empty");
   }
 }
 
@@ -768,7 +774,7 @@ async function handleReadCommand(args) {
   const backend = defaultBackend();
   let tab;
   try {
-    const opened = await openPage({ target: "linux", backend, profile, url });
+    const opened = await openPage({ target: "linux", backend, profile, url, finalState: "none" });
     tab = opened.active_tab;
     const page = await readTab(tab, flags.has("--links"));
     const problem = unreadableReason(page);

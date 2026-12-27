@@ -84,6 +84,35 @@ test('execute looks again before reporting that nothing changed', async () => {
   assert.equal(looks, 7);
 });
 
+test('waiting for a page to settle keeps every kind of change', async () => {
+  const text = page('- button "Go" [ref=e2]');
+  let looks = 0;
+  let title = 'Before';
+  const runner = { batch: async (_target, commands) => ({ exitCode: 0, items: commands.map(([op]) => {
+    if (op === 'click') title = 'After';
+    if (op === 'fill') return { success: false, error: 'no such field' };
+    if (op === 'snapshot') { looks += 1; return { success: true, result: { snapshot: text, refs: {} } }; }
+    return { success: true, result: { tabs: [{ active: true, targetId: 'TAB', title, url: 'https://example.test/' }] } };
+  }) }) };
+  const browser = new FastBrowser({ runner, settleDelays: [1, 1] });
+  const act = (...actions) => browser.execute({ browser_target: 'linux', tab: 'TAB', actions });
+  await browser.observe({ browser_target: 'linux', tab: 'TAB' });
+  // Only the title changed, which the first look already saw.
+  const { final_state } = await act({ op: 'click', target: 'e2' });
+  assert.equal(final_state.changes, '');
+  assert.equal(final_state.tabs?.[0].title, 'After');
+  assert.equal('tabs' in (await act({ op: 'press', key: 'Tab' })).final_state, false); // Reported once.
+
+  // The last action that ran decides, not one that failed after it.
+  looks = 0;
+  await act({ op: 'wait', milliseconds: 1 }, { op: 'fill', target: 'e2', value: 'x' });
+  assert.equal(looks, 1);
+
+  browser.lastViews.set('GONE', {});
+  await act({ op: 'tab_close', tab: 'GONE' });
+  assert.equal(browser.lastViews.has('GONE'), false);
+});
+
 // Long enough to be cut: 100 links down a page, in a window that shows ten at a time.
 function longPage() {
   let scroll = 0;
@@ -144,6 +173,18 @@ test('a long page returns its on-screen part, and scrolling reports what came in
   await browser.observe({ browser_target: 'linux', tab: 'TAB' });
   const scrolled = await browser.execute({ browser_target: 'linux', tab: 'TAB', actions: [{ op: 'scroll', delta_y: 50 }] });
   assert.match(scrolled.final_state.changes ?? scrolled.final_state.snapshot, /Link 14 /);
+
+  // A smooth scroll moves the window a moment later, without changing the page itself.
+  long.scrollTo(0);
+  await browser.observe({ browser_target: 'linux', tab: 'TAB' });
+  browser.settleDelays = [1, 1];
+  let reads = 0;
+  runner.offscreenRefs = async (_target, _selection, _tab, refs) => {
+    if (++reads === 2) long.scrollTo(50);
+    return offscreenRefs(long.cdp, refs);
+  };
+  const late = (await browser.execute({ browser_target: 'linux', tab: 'TAB', actions: [{ op: 'press', key: 'End' }] })).final_state;
+  assert.match(late.changes ?? late.snapshot, /Link 14 /);
 
   // A browser that cannot say what is on screen returns the whole page.
   runner.offscreenRefs = async () => null;
