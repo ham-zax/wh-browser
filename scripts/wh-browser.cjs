@@ -8,6 +8,8 @@
 //        wh-browser profile list|add|remove ...        (manage CloakBrowser profiles)
 //        wh-browser proxy set <profile> <url|off>      (set or clear profile proxy)
 //        wh-browser open|login [--windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]
+//        wh-browser read [profile] <url>               (page text; Blood Browser first, then the default browser)
+//        wh-browser view [--profile NAME] [tab]        (live window for a Blood Browser tab)
 //        wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]
 //        wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--from-backend ...] [--url URL] [--close-source] [--swap]
 const { spawn, spawnSync } = require("node:child_process");
@@ -558,12 +560,7 @@ async function handleOpenCommand(args) {
     else if (!url) url = arg;
     else throw new Error("usage: wh-browser open [--windows|--target linux|windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]");
   }
-  if (!backend) {
-    const cfg = readBrowserFastConfig();
-    backend = ["chrome", "patchright", "cloakbrowser"].includes(cfg?.linux?.browser)
-      ? cfg.linux.browser
-      : "patchright";
-  }
+  backend ||= defaultBackend();
   if (swap) {
     if (!["patchright", "cloakbrowser"].includes(backend)) {
       throw new Error("--swap is supported for patchright and cloakbrowser shared profiles");
@@ -584,46 +581,149 @@ async function handleOpenCommand(args) {
     }
     profile = effectiveProfile;
   }
-  await ensure("fast");
-  const observeArgs = { browser_target: target, browser_backend: backend, scope: "compact" };
-  if (profile) observeArgs.browser_profile = profile;
-  const obs = await call("fast", "tools/call", { name: "observe", arguments: observeArgs });
-  if (obs.error || obs.result?.isError) {
-    const text = obs.error?.message || obs.result?.content?.map((c) => c.text).join("\n") || "observe failed";
-    throw new Error(text);
-  }
-  const state = obs.result.structuredContent || JSON.parse(obs.result.content[0].text);
-  let activeTab = state.active_tab;
-  let finalUrl = state.origin;
-  if (url) {
-    const exec = await call("fast", "tools/call", {
-      name: "execute",
-      arguments: {
-        browser_target: target,
-        browser_backend: state.browser_backend || backend,
-        ...(state.browser_profile ? { browser_profile: state.browser_profile } : {}),
-        tab: activeTab,
-        actions: [{ op: "navigate", url }],
-        final_state: "compact",
-      },
-    });
-    if (exec.error || exec.result?.isError) {
-      const text = exec.error?.message || exec.result?.content?.map((c) => c.text).join("\n") || "navigate failed";
-      throw new Error(text);
-    }
-    const execState = exec.result.structuredContent || JSON.parse(exec.result.content[0].text);
-    activeTab = execState.final_state?.active_tab || activeTab;
-    finalUrl = execState.final_state?.origin || url;
-  }
+  const page = await openPage({ target, backend, profile, url });
+  // Agents get the page in the same reply. A person at a terminal sees the window instead.
+  const snapshot = process.stdout.isTTY ? {} : clip(page.snapshot, "snapshot", page.active_tab);
   console.log(JSON.stringify({
     target,
-    backend: state.browser_backend || backend,
-    profile: state.browser_profile,
+    backend: page.browser_backend,
+    profile: page.browser_profile,
     ...(swap ? { swapped: true } : {}),
-    active_tab: activeTab,
-    url: finalUrl,
-    tabs: state.tabs?.length ?? 0,
+    active_tab: page.active_tab,
+    url: page.origin,
+    tabs: page.tabs?.length ?? 0,
+    ...snapshot,
   }, null, 2));
+}
+
+function defaultBackend() {
+  const browser = readBrowserFastConfig()?.linux?.browser;
+  return ["chrome", "patchright", "cloakbrowser"].includes(browser) ? browser : "patchright";
+}
+
+async function fastTool(name, args) {
+  const reply = await call("fast", "tools/call", { name, arguments: args });
+  if (reply.error || reply.result?.isError) {
+    throw new Error(reply.error?.message || reply.result?.content?.map((c) => c.text).join("\n") || `${name} failed`);
+  }
+  return reply.result.structuredContent || JSON.parse(reply.result.content[0].text);
+}
+
+// Claims a tab, navigates it and returns its state with an interactive snapshot.
+async function openPage({ target, backend, profile, url }) {
+  await ensure("fast");
+  const state = await fastTool("observe", {
+    browser_target: target, browser_backend: backend, ...(profile ? { browser_profile: profile } : {}),
+  });
+  if (!url) return state;
+  const run = await fastTool("execute", {
+    browser_target: target,
+    browser_backend: state.browser_backend || backend,
+    ...(state.browser_profile ? { browser_profile: state.browser_profile } : {}),
+    tab: state.active_tab,
+    actions: [{ op: "navigate", url }],
+    final_state: "interactive",
+  });
+  if (run.outcome !== "completed" || !run.final_state) {
+    const reason = run.steps?.[0]?.error || run.transition_error || run.context_error || run.final_state_error || run.outcome;
+    throw Object.assign(new Error(`could not open ${url}: ${reason}`), { tab: state.active_tab });
+  }
+  return { ...run.final_state, browser_backend: state.browser_backend || backend };
+}
+
+// Cuts long page content at a line break and says how to get the rest.
+const MAX_REPLY_CHARS = 20000;
+function clip(text, key, tab) {
+  if (text.length <= MAX_REPLY_CHARS) return { [key]: text };
+  const end = text.lastIndexOf("\n", MAX_REPLY_CHARS);
+  return {
+    [key]: text.slice(0, end > 0 ? end : MAX_REPLY_CHARS),
+    truncated: `showing ${end > 0 ? end : MAX_REPLY_CHARS} of ${text.length} characters; ` + (key === "snapshot"
+      ? `run: wh-browser fast observe '{"tab":"${tab}"}'`
+      : `run: wh-browser fast inspect '{"tab":"${tab}","kind":"eval","expression":"document.body.innerText"}'`),
+  };
+}
+
+const PAGE_TEXT = `(() => {
+  const main = document.querySelector("main, [role=main]");
+  const text = (main && main.innerText.trim().length > 200 ? main : document.body)?.innerText ?? "";
+  return { url: location.href, title: document.title, text: text.replace(/\\n\\s*\\n\\s*\\n/g, "\\n\\n").trim() };
+})()`;
+
+async function readTab(tab) {
+  const inspect = async (kind, extra) => (await fastTool("inspect", { tab, kind, ...extra })).result;
+  let page;
+  // Script-built pages can be empty just after load, so let a short page settle.
+  for (const wait of [0, 1000, 2000]) {
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    const previous = page?.text;
+    page = (await inspect("eval", { expression: PAGE_TEXT })).result;
+    if (page.text.length >= 100 || (page.text && page.text === previous)) break;
+  }
+  const { requests = [] } = await inspect("network", { filter: page.url.split(/[?#]/)[0] });
+  page.status = requests.findLast((item) => item.resourceType === "Document" && item.url === page.url.split("#")[0])?.status;
+  page.authGate = (await inspect("health")).authGate;
+  return page;
+}
+
+// Why another browser might do better with this page, or null when it read fine.
+function unreadableReason({ authGate, status, text }) {
+  if (authGate === "HUMAN_CHECK_REQUIRED") return "the site asked for a human check";
+  if (authGate === "LOGIN_REQUIRED") return "the page needs a login";
+  if ([401, 403, 429, 503].includes(status)) return `the site answered HTTP ${status}`;
+  if (!text) return "the page was empty";
+  if (text.length < 1000 && /(enable|requires?|turn on) javascript|browser (is )?(not supported|unsupported)|unsupported browser|access denied|unusual traffic|are you a robot/i.test(text)) {
+    return "the site refused this browser";
+  }
+  return null;
+}
+
+async function handleReadCommand(args) {
+  const url = args.pop();
+  const [profile, ...extra] = args;
+  if (!/^https?:\/\//i.test(url || "") || extra.length) throw new Error("usage: wh-browser read [profile] <http(s) url>");
+  if (profile) validProfileName(profile);
+  let fallbackReason;
+  for (const backend of ["bloodbrowser", defaultBackend()]) {
+    const last = backend !== "bloodbrowser";
+    let tab;
+    let reason;
+    try {
+      const opened = await openPage({ target: "linux", backend, profile, url });
+      tab = opened.active_tab;
+      const page = await readTab(tab);
+      reason = unreadableReason(page);
+      if (!reason || last) {
+        console.log(JSON.stringify({
+          backend, profile: opened.browser_profile,
+          ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
+          ...(reason ? { problem: reason } : {}),
+          active_tab: tab, url: page.url, title: page.title,
+          ...clip(page.text, "text", tab),
+        }, null, 2));
+        return;
+      }
+    } catch (error) {
+      if (last) throw error;
+      tab ??= error.tab;
+      reason = error.message.split("\n")[0].slice(0, 300);
+    }
+    fallbackReason = `Blood Browser: ${reason}`;
+    if (tab) await fastTool("execute", { tab, actions: [{ op: "tab_close", tab }], final_state: "none" }).catch(() => {});
+  }
+}
+
+// Starts the viewer in the background and returns once its window is open.
+function handleViewCommand(args) {
+  return new Promise((resolve, reject) => {
+    const viewer = spawn(process.execPath, [path.join(__dirname, "blood-view.mjs"), ...args],
+      { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    let errors = "";
+    viewer.stderr.on("data", (chunk) => { errors += chunk; });
+    viewer.once("error", reject);
+    viewer.once("exit", () => reject(new Error(errors.match(/Error: (.*)/)?.[1] || "the live window did not start")));
+    viewer.stdout.once("data", (url) => { process.stdout.write(`live window: ${url}`); viewer.unref(); resolve(); process.exit(0); });
+  });
 }
 
 async function handleSwapCommand(args) {
@@ -840,6 +940,8 @@ async function main() {
   if (tier === "profile") return handleProfileCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "proxy") return handleProxyCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "open" || tier === "login") return handleOpenCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
+  if (tier === "read") return handleReadCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
+  if (tier === "view") return handleViewCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "swap") return handleSwapCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (tier === "handoff") return handleHandoffCommand([cmd, arg, ...rest].filter((x) => x !== undefined));
   if (cmd === "stop") {
@@ -856,7 +958,7 @@ async function main() {
     return;
   }
   if (!servers[tier] || !cmd) {
-    console.error("usage: wh-browser <fast|devtools|daily> <tools|schema <tool>|stop|<tool> [json|-]> | status | profile ... | proxy ... | open [profile] [url]");
+    console.error("usage: wh-browser <fast|devtools|daily> <tools|schema <tool>|stop|<tool> [json|-]> | status | profile ... | proxy ... | open [profile] [url] | read [profile] <url> | view [tab]");
     process.exit(2);
   }
   await ensure(tier);

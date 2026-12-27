@@ -34,6 +34,7 @@ import {
   readBrowserLevelTargets,
   readTargetInfo
 } from './target-info.mjs';
+import { snapshotChanges } from './snapshot-changes.mjs';
 import { readExternalCdpPages, closeExternalOwnedPage } from './external-pinned-session.mjs';
 import targetProbe from './windows-page-watch.cjs';
 
@@ -52,6 +53,7 @@ const WINDOWS_AGENT_BROWSER_LEGACY_BIN_SOURCE = path.join(WINDOWS_AGENT_BROWSER_
 const WINDOWS_AGENT_BROWSER_LEGACY_SOURCE = path.join(DIR, 'node_modules', 'agent-browser', 'bin', 'agent-browser-win32-x64.exe');
 const WINDOWS_RUNNER_SOURCE = path.join(DIR, 'windows-runner.cjs');
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_LAST_VIEWS = 64;
 const AGENT_BROWSER_MAX_OUTPUT_CHARS = 262144;
 const DEFAULT_BROWSER_ARTIFACTS_FILE = path.join(os.homedir(), '.config', 'mcp-dev-bridge', 'browser-artifacts.json');
 const DEFAULT_LINUX_CHROME_PROFILES_ROOT = path.join(
@@ -1500,6 +1502,7 @@ export class FastBrowser {
     this.artifactManifestPath = artifactManifestPath;
     this.operationTails = new Map();
     this.tabBindings = new TabBindingRegistry();
+    this.lastViews = new Map(); // tab -> the snapshot its caller last received
   }
 
   async withTargetLock(target, operation) {
@@ -1643,8 +1646,9 @@ export class FastBrowser {
     return { tab: args.tab, ...result };
   }
 
-  async observeUnlocked(target, { scope = 'interactive', include_urls = true, tab, browserBackend, browserProfile, sessionTab } = {}) {
+  async observeUnlocked(target, { scope = 'interactive', include_urls = true, tab, browserBackend, browserProfile, sessionTab, changes = false } = {}) {
     let selectedTab = tab === undefined ? undefined : requiredString(tab, 'tab');
+    let alreadyActive = false;
     const runnerOptions = { browserBackend, browserProfile, sessionTab: sessionTab ?? selectedTab };
     if (selectedTab === undefined) {
       const listed = await this.listTabsUnlocked(target, runnerOptions);
@@ -1653,12 +1657,17 @@ export class FastBrowser {
       const current = tabs.find(item => item.active === true) ?? tabs[0];
       selectedTab = current?.targetId ?? current?.tabId;
       if (!selectedTab) throw fastError('BROWSER_FAST_OBSERVE_FAILED', 'browser has no tab available');
+      alreadyActive = changes && current.active === true;
       runnerOptions.sessionTab ??= selectedTab;
     }
-    const selected = await this.runner.batch(target, [['tab', selectedTab]], { bail: true, ...runnerOptions });
-    if (selected.contextError) throw fastError('BROWSER_FAST_OBSERVE_FAILED', selected.contextError);
-    const selectedItem = selected.items[0];
-    if (selectedItem?.success !== true) throw fastError('BROWSER_FAST_OBSERVE_FAILED', selectedItem?.error || `failed to select tab ${selectedTab}`);
+    // Selecting a tab clears its refs, even when it is already the active one. After an
+    // action the tab was just verified, so keep the refs and report only what changed.
+    if (!alreadyActive) {
+      const selected = await this.runner.batch(target, [['tab', selectedTab]], { bail: true, ...runnerOptions });
+      if (selected.contextError) throw fastError('BROWSER_FAST_OBSERVE_FAILED', selected.contextError);
+      const selectedItem = selected.items[0];
+      if (selectedItem?.success !== true) throw fastError('BROWSER_FAST_OBSERVE_FAILED', selectedItem?.error || `failed to select tab ${selectedTab}`);
+    }
 
     const commands = [snapshotCommand(scope, include_urls), ['tab', 'list']];
     const batch = await this.runner.batch(target, commands, { bail: true, ...runnerOptions });
@@ -1686,14 +1695,24 @@ export class FastBrowser {
       [activeTab, ...tabs.map(item => item.tab_id)].filter(Boolean),
       { target, browserBackend: resolvedBackend, browserProfile: resolvedProfile }
     );
+    // Every ref, role and name is already in the snapshot text.
+    const snapshot = snapshotItem.snapshot ?? '';
+    const previous = this.lastViews.get(activeTab);
+    const diff = changes && previous && previous.scope === scope && previous.include_urls === include_urls
+      ? snapshotChanges(previous.snapshot, snapshot)
+      : null;
+    if (activeTab) {
+      this.lastViews.delete(activeTab);
+      this.lastViews.set(activeTab, { scope, include_urls, snapshot });
+      if (this.lastViews.size > MAX_LAST_VIEWS) this.lastViews.delete(this.lastViews.keys().next().value);
+    }
     return {
       browser_target: target,
       browser_backend: resolvedBackend,
       browser_profile: resolvedProfile,
       active_tab: activeTab,
       origin,
-      snapshot: snapshotItem.snapshot ?? '',
-      refs: snapshotItem.refs ?? {},
+      ...(diff === null ? { snapshot } : { changes: diff }),
       tabs,
       memory
     };
@@ -1740,7 +1759,7 @@ export class FastBrowser {
     }));
   }
 
-  async execute({ browser_target, browser_backend, browser_profile, actions, stop_on_error = true, final_state = 'interactive', tab } = {}) {
+  async execute({ browser_target, browser_backend, browser_profile, actions, stop_on_error = true, final_state = 'changes', tab } = {}) {
     const requestedTab = requiredTab(tab);
     const { target, requested } = this.resolveBoundCallSelectors({
       browser_target,
@@ -1909,10 +1928,13 @@ export class FastBrowser {
       let finalStateError;
       if (final_state !== 'none') {
         try {
-          if (!['interactive', 'compact', 'full'].includes(final_state)) throw fastError('INVALID_ARGUMENT', `unknown final_state: ${String(final_state)}`);
+          if (!['changes', 'interactive', 'compact', 'full'].includes(final_state)) throw fastError('INVALID_ARGUMENT', `unknown final_state: ${String(final_state)}`);
+          const changes = final_state === 'changes';
+          const view = changes ? this.lastViews.get(sessionSelection.sessionTab) : undefined;
           finalState = await this.observeUnlocked(target, {
-            scope: final_state,
-            include_urls: true,
+            scope: changes ? view?.scope ?? 'interactive' : final_state,
+            include_urls: view?.include_urls ?? true,
+            changes,
             ...sessionSelection
           });
         } catch (error) {
@@ -2121,7 +2143,7 @@ export function createBrowserFastServer({ browser } = {}) {
     },
     {
       name: 'execute',
-      description: 'Execute multiple mechanical browser actions locally in one call, including hover, wheel scroll, drag, and upload by logical approved artifact name rather than raw filesystem paths. Managed Patchright and CloakBrowser route supported input through their humanized Playwright layer while Agent Browser keeps refs and tab identity. After a click, exactly one new tab is followed before later actions only when Chromium verifies its opener is the clicked tab; multiple new tabs or unverifiable ownership stop the sequence without guessing. Defaults to fail-fast, never auto-retries, and reports completed/failed/unknown/not-run steps plus final compact state so partial step outcomes are explicit.',
+      description: 'Execute multiple mechanical browser actions locally in one call, including hover, wheel scroll, drag, and upload by logical approved artifact name rather than raw filesystem paths. Managed Patchright and CloakBrowser route supported input through their humanized Playwright layer while Agent Browser keeps refs and tab identity. After a click, exactly one new tab is followed before later actions only when Chromium verifies its opener is the clicked tab; multiple new tabs or unverifiable ownership stop the sequence without guessing. Defaults to fail-fast, never auto-retries, and reports completed/failed/unknown/not-run steps plus what changed on the page so partial step outcomes are explicit.',
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
       inputSchema: {
         type: 'object',
@@ -2132,7 +2154,7 @@ export function createBrowserFastServer({ browser } = {}) {
           tab: { type: 'string', minLength: 1, description: 'Required tab ID from the latest observe result. Execution validates that the pinned Agent Browser session is still on this exact tab and fails closed on mismatch; it does not switch tabs.' },
           actions: { type: 'array', items: ACTION_SCHEMA, minItems: 1, maxItems: 64 },
           stop_on_error: { type: 'boolean', default: true, description: 'Stop at the first failed action. The executor never retries actions automatically.' },
-          final_state: { type: 'string', enum: ['none', 'interactive', 'compact', 'full'], default: 'interactive' }
+          final_state: { type: 'string', enum: ['changes', 'none', 'interactive', 'compact', 'full'], default: 'changes', description: 'changes returns only snapshot lines added (+) or removed (-) since this tab was last returned, each group under one unchanged line; an empty string means nothing changed, and earlier refs on unchanged lines stay valid. It returns a full snapshot instead for a new page or a large change. The other values always return a full snapshot, or none.' }
         },
         required: ['tab', 'actions'],
         additionalProperties: false

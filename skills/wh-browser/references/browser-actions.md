@@ -42,7 +42,10 @@ wh-browser fast watch '{"tab":"TAB","selector":"[data-state=complete]","extract_
 
 ### Interact with a page
 
-1. `wh-browser fast observe '{"scope":"compact"}'` → `active_tab`, `refs`, `tabs`.
+For a new page, `wh-browser open <url>` does steps 1 and 2 in one call.
+
+1. `wh-browser fast observe '{"scope":"compact"}'` → `active_tab`, `tabs` and a `snapshot`
+   whose lines carry the refs.
    The first snapshot observation on a fresh managed CloakBrowser claims its blank launch tab. A later
    snapshot observation that omits `tab` reuses a blank tab untouched for 10 minutes, and otherwise opens a
    new tab. Pass your `tab` on every later call so one task keeps one tab.
@@ -53,6 +56,11 @@ wh-browser fast watch '{"tab":"TAB","selector":"[data-state=complete]","extract_
 3. `execute` with that `tab` and up to 64 `actions`. See **Action fields** below. Within the same daemon/MCP server session, `execute` and `inspect` inherit `browser_target`/`browser_backend`/`browser_profile` from the observed `tab` if omitted (explicit conflicting selectors fail closed). `target` and
    `destination` accept only a ref from the latest observe or `final_state`. Fail-fast, never
    retries.
+   By default `final_state.changes` holds only the snapshot lines added (`+`) or removed (`-`)
+   since that tab was last returned. An empty string means nothing had changed yet, so use
+   `watch` for slow updates. Refs on unchanged lines stay valid. A new page or a large change
+   returns a full `final_state.snapshot` instead. To force one, set `"final_state":"interactive"`,
+   for example when another agent also uses the tab.
 4. Re-`observe` with `"tab"` when refs are stale. Use `inspect` on the same `"tab"` for `console`, `errors`, `network`, `eval`, `vitals`, or `screenshot`. `vitals` reloads the page, so unsaved input is lost and refs go stale. Finish with
    `{"op":"tab_close","tab":"<tab>"}` on each tab you own. The last remaining tab cannot
    close (`Cannot close the last Linux tab`); leave it blank.

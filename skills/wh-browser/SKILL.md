@@ -31,6 +31,8 @@ wh-browser <fast|devtools|daily> <tool> '<json>'      # call; use '-' to read JS
 wh-browser profile list|add|remove ...          # manage CloakBrowser profiles & inspect Patchright profiles
 wh-browser proxy set <profile> <url|off>        # set or clear a profile proxy
 wh-browser open [--windows] [--backend chrome|patchright|cloakbrowser|bloodbrowser] [--swap] [profile] [url]  # open visible browser for manual login
+wh-browser read [profile] <url>                 # page text; picks the browser itself
+wh-browser view [--profile NAME] [tab]          # live window for a headless Blood Browser tab
 wh-browser swap [--linux|--windows] <profile> <patchright|cloakbrowser> [url]  # cleanly swap a shared profile between Patchright and CloakBrowser
 wh-browser handoff <profile> <windows|linux> [--backend patchright|cloakbrowser] [--url URL] [--close-source] [--swap]  # carry logins/storage/tabs across OSes via CDP
 ```
@@ -46,9 +48,17 @@ Exit code 1 on tool error.
 
 Escalate only when the cheaper tier can't do it.
 
-For light reading of public pages, Fast can use [Blood Browser](references/targets-and-handoff.md#blood-browser),
-an experimental non-Chromium engine: `wh-browser open --backend bloodbrowser <url>`.
-Keep the default browser for sign-ins, bot-protected sites, media and visual checks.
+Start with one of these two commands:
+
+- **To read a public page:** `wh-browser read <url>` returns `text`, `title` and `active_tab`.
+  It uses the light [Blood Browser](references/targets-and-handoff.md#blood-browser) first and
+  retries in the default browser when the page is blocked, empty or needs a login.
+  `fallback_reason` says why it switched. `problem` means the default browser was stopped too.
+- **To interact, sign in or check visuals:** `wh-browser open <url>` returns `active_tab` and
+  a `snapshot` with refs, so act on it directly without a separate `observe`.
+
+Replies over 20,000 characters end with `truncated`, which gives the command for the rest.
+Both commands open a new tab on Linux. Close it with `tab_close` when you finish.
 
 To save memory or CPU here, a browser can also run on
 [another machine over SSH](references/targets-and-handoff.md#use-a-browser-on-another-machine).

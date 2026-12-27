@@ -31,7 +31,11 @@ wh-browser open --backend bloodbrowser https://example.com
   video do not play, and sites that block automation will block it.
 - If a page is blank or incomplete, retry it in Patchright before calling the site broken.
 - `inspect` with `vitals` runs but can return empty metrics. Measure in Patchright.
-- There is no window. Humanized input, proxies, `swap`, `handoff` and Windows are
+- It has no window of its own. `wh-browser view` shows the tab live in a Chrome window
+  and passes clicks and typing to it. Fast keeps running while that window is open.
+- Some page scripts do nothing here that work in Chrome. If an action has no effect,
+  repeat the task in Patchright.
+- Humanized input, proxies, `swap`, `handoff` and Windows are
   not supported.
 - Profiles live under `$XDG_STATE_HOME/mcp-dev-bridge/bloodbrowser/profiles`.
 
